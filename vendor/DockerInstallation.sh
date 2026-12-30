@@ -1,6 +1,6 @@
 #!/bin/bash
 ## Author: SuperManito
-## Modified: 2026-05-16
+## Modified: 2026-12-15
 ## License: MIT
 ## GitHub: https://github.com/SuperManito/LinuxMirrors
 ## Website: https://linuxmirrors.cn
@@ -66,14 +66,14 @@ mirror_list_extranet=(
     "mirrors.aliyun.com/docker-ce"
     "mirrors.tencent.com/docker-ce"
     "mirrors.huaweicloud.com/docker-ce"
-    "mirrors.volces.com/docker-ce"
+    "mirrors.volces.com/docker"
 )
 # 软件源内网地址列表
 mirror_list_intranet=(
     "mirrors.cloud.aliyuncs.com/docker-ce"
     "mirrors.tencentyun.com/docker-ce"
     "mirrors.myhuaweicloud.com/docker-ce"
-    "mirrors.ivolces.com/docker-ce"
+    "mirrors.ivolces.com/docker"
 )
 
 ## 赞助商广告
@@ -128,6 +128,7 @@ SYSTEM_MANJARO="Manjaro"
 SYSTEM_ALPINE="Alpine"
 SYSTEM_GENTOO="Gentoo"
 SYSTEM_NIXOS="NixOS"
+SYSTEM_VOID="Void"
 
 ## 定义系统版本文件
 File_LinuxRelease=/etc/os-release
@@ -156,6 +157,7 @@ Dir_AptAdditionalSources=/etc/apt/sources.list.d
 Dir_YumRepos=/etc/yum.repos.d
 File_DebianSources=$Dir_AptAdditionalSources/debian.sources
 File_UbuntuSources=$Dir_AptAdditionalSources/ubuntu.sources
+File_LinuxMintSources=$Dir_AptAdditionalSources/official-package-repositories.sources
 
 ## 定义 Docker 相关变量
 Dir_Docker=/etc/docker
@@ -243,6 +245,15 @@ function handle_command_options() {
                 shift
             else
                 command_error "$1" "$(msg "error.cmd.options.sourceRepository")"
+            fi
+            ;;
+        ## 指定 Docker CE 软件源仓库版本代号
+        --branch-codename)
+            if [ "$2" ]; then
+                SOURCE_BRANCH_CODENAME="$2"
+                shift
+            else
+                command_error "$1" "$(msg "error.cmd.options.branchCodename")"
             fi
             ;;
         ## 指定 Docker CE 软件源仓库版本
@@ -623,8 +634,8 @@ function collect_system_info() {
             fi
             SYSTEM_VERSION_CODENAME="${DEBIAN_CODENAME:-"$(get_os_release_value VERSION_CODENAME)"}"
         fi
-        # Raspberry Pi OS
-        if [ -s "${File_RaspberryPiOSRelease}" ]; then
+        ## Raspberry Pi OS 判定
+        if [[ "${SYSTEM_FACTIONS}" == "${SYSTEM_DEBIAN}" ]] && [ -s "${File_RaspberryPiOSRelease}" ]; then
             SYSTEM_JUDGMENT="${SYSTEM_RASPBERRY_PI_OS}"
             SYSTEM_PRETTY_NAME="${SYSTEM_RASPBERRY_PI_OS}"
         fi
@@ -639,26 +650,33 @@ function collect_system_info() {
             ## 是否使用 DEB822 格式
             if [[ "${SYSTEM_VERSION_ID_MAJOR}" && "${SYSTEM_VERSION_ID_MAJOR}" -ge 13 ]]; then
                 USE_DEB822_FORMAT="true"
+            elif [ -f "${File_DebianSources}" ]; then
+                USE_DEB822_FORMAT="true"
             fi
         fi
         if [[ "${SYSTEM_JUDGMENT}" == "${SYSTEM_UBUNTU}" ]]; then
             ## 是否使用 DEB822 格式
             if [[ "${SYSTEM_VERSION_ID_MAJOR}" && "${SYSTEM_VERSION_ID_MAJOR}" -ge 24 ]]; then
                 USE_DEB822_FORMAT="true"
+            elif [ -f "${File_UbuntuSources}" ]; then
+                USE_DEB822_FORMAT="true"
             fi
         fi
-        # Debian DEB822 格式源文件
-        if [[ "${SYSTEM_JUDGMENT}" == "${SYSTEM_DEBIAN}" ]] && [ -f "${File_DebianSources}" ]; then
-            USE_DEB822_FORMAT="true"
+        if [[ "${SYSTEM_JUDGMENT}" == "${SYSTEM_LINUX_MINT}" ]]; then
+            ## 是否使用 DEB822 格式
+            if [[ "${SYSTEM_VERSION_ID_MAJOR}" && "${SYSTEM_VERSION_ID_MAJOR}" -ge 27 ]]; then
+                USE_DEB822_FORMAT="true"
+            elif [ -f "${File_LinuxMintSources}" ]; then
+                USE_DEB822_FORMAT="true"
+            fi
         fi
-        # Ubuntu DEB822 格式源文件
-        if [[ "${SYSTEM_JUDGMENT}" == "${SYSTEM_UBUNTU}" ]] && [ -f "${File_UbuntuSources}" ]; then
+        if [[ "${SYSTEM_JUDGMENT}" == "${SYSTEM_KALI}" ]]; then
             USE_DEB822_FORMAT="true"
         fi
         ;;
     "${SYSTEM_REDHAT}")
         SYSTEM_JUDGMENT="$(awk '{printf $1}' $File_RedHatRelease)"
-        ## 特殊系统判断
+        ## 针对特定系统的判定
         # Red Hat Enterprise Linux
         grep -q "${SYSTEM_RHEL}" $File_RedHatRelease && SYSTEM_JUDGMENT="${SYSTEM_RHEL}"
         # CentOS Stream
@@ -704,90 +722,6 @@ function collect_system_info() {
         output_error "$(msg "error.unknownArch" "${DEVICE_ARCH_RAW}")"
         ;;
     esac
-    ## 定义软件源仓库名称
-    if [[ -z "${SOURCE_BRANCH}" ]]; then
-        case "${SYSTEM_FACTIONS}" in
-        "${SYSTEM_DEBIAN}" | "${SYSTEM_OPENKYLIN}")
-            local debian_codename_latest="trixie"
-            case "${SYSTEM_JUDGMENT}" in
-            "${SYSTEM_DEBIAN}")
-                SOURCE_BRANCH="debian"
-                ;;
-            "${SYSTEM_UBUNTU}" | "${SYSTEM_ZORIN}")
-                SOURCE_BRANCH="ubuntu"
-                ;;
-            "${SYSTEM_KALI}")
-                SOURCE_BRANCH="debian"
-                SOURCE_BRANCH_CODENAME="${debian_codename_latest}"
-                USE_DEB822_FORMAT="true"
-                ;;
-            "${SYSTEM_LINUX_MINT}")
-                if [[ "${SYSTEM_NAME}" == *"LMDE"* ]]; then
-                    SOURCE_BRANCH="debian"
-                    SOURCE_BRANCH_CODENAME="$(get_os_release_value DEBIAN_CODENAME)"
-                else
-                    SOURCE_BRANCH="ubuntu"
-                    SOURCE_BRANCH_CODENAME="$(get_os_release_value UBUNTU_CODENAME)"
-                fi
-                if [[ -z "${SOURCE_BRANCH_CODENAME}" ]]; then
-                    SOURCE_BRANCH="debian"
-                    SOURCE_BRANCH_CODENAME="bookworm"
-                fi
-                ;;
-            "${SYSTEM_RASPBERRY_PI_OS}")
-                case "${DEVICE_ARCH_RAW}" in
-                x86_64 | aarch64)
-                    SOURCE_BRANCH="debian"
-                    ;;
-                *)
-                    # 注：自 Docker 29 版本起将不再提供此分支仓库
-                    SOURCE_BRANCH="raspbian"
-                    ;;
-                esac
-                ;;
-            # "${SYSTEM_KYLIN_DESKTOP}")
-            #     SOURCE_BRANCH="ubuntu"
-            #     case "${SYSTEM_VERSION_ID_MAJOR}" in
-            #     "v10")
-            #         SOURCE_BRANCH_CODENAME="focal"
-            #         ;;
-            #     "v11")
-            #         SOURCE_BRANCH_CODENAME="noble"
-            #         ;;
-            #     *)
-            #         SOURCE_BRANCH_CODENAME="noble"
-            #         ;;
-            #     esac
-            #     ;;
-            "${SYSTEM_OPENKYLIN}")
-                SOURCE_BRANCH="debian"
-                SOURCE_BRANCH_CODENAME="${debian_codename_latest}"
-                ;;
-            *)
-                # 其余 Debian 系衍生操作系统
-                SOURCE_BRANCH="debian"
-                SOURCE_BRANCH_CODENAME="bookworm"
-                ;;
-            esac
-            ;;
-        "${SYSTEM_REDHAT}" | "${SYSTEM_OPENEULER}" | "${SYSTEM_OPENCLOUDOS}" | "${SYSTEM_ANOLISOS}" | "${SYSTEM_TENCENTOS}" | "${SYSTEM_KYLIN_SERVER}")
-            case "${SYSTEM_JUDGMENT}" in
-            "${SYSTEM_FEDORA}")
-                SOURCE_BRANCH="fedora"
-                ;;
-            "${SYSTEM_RHEL}")
-                SOURCE_BRANCH="rhel"
-                ;;
-            *)
-                SOURCE_BRANCH="centos"
-                ;;
-            esac
-            if [[ "${DEVICE_ARCH_RAW}" == "s390x" ]]; then
-                output_error "$(msg "error.unsupportS390x")"
-            fi
-            ;;
-        esac
-    fi
     ## 定义软件源更新文字
     case "${SYSTEM_FACTIONS}" in
     "${SYSTEM_DEBIAN}" | "${SYSTEM_OPENKYLIN}")
@@ -1162,18 +1096,11 @@ function install_dependency_packages() {
         commands+=("${package_manager} install -y ca-certificates curl")
         ;;
     "${SYSTEM_REDHAT}" | "${SYSTEM_OPENEULER}" | "${SYSTEM_OPENCLOUDOS}" | "${SYSTEM_ANOLISOS}" | "${SYSTEM_TENCENTOS}" | "${SYSTEM_KYLIN_SERVER}")
-        case "${SYSTEM_VERSION_ID_MAJOR}" in
-        7)
+        if [[ "${package_manager}" == "dnf" ]]; then
+            commands+=("${package_manager} install -y dnf-plugins-core")
+        else
             commands+=("${package_manager} install -y yum-utils device-mapper-persistent-data lvm2")
-            ;;
-        *)
-            if [[ "${package_manager}" == "dnf" ]]; then
-                commands+=("${package_manager} install -y dnf-plugins-core")
-            else
-                commands+=("${package_manager} install -y yum-utils device-mapper-persistent-data lvm2")
-            fi
-            ;;
-        esac
+        fi
         ;;
     esac
     if [[ "${PURE_MODE}" == "true" ]]; then
@@ -1196,13 +1123,109 @@ function install_dependency_packages() {
 
 ## 配置 Docker CE 源
 function configure_docker_ce_mirror() {
+    local -a commands=()
+
     if [[ -z "${SOURCE}" ]]; then
         SOURCE="download.docker.com"
     fi
-    local -a commands=()
+
     case "${SYSTEM_FACTIONS}" in
+    ## Debian 系
     "${SYSTEM_DEBIAN}" | "${SYSTEM_OPENKYLIN}")
-        ## 处理 GPG 密钥
+        # 定义软件源配置
+        local latest_debian_codename="trixie"
+        local detected_branch=""
+        local detected_codename=""
+        case "${SYSTEM_JUDGMENT}" in
+        "${SYSTEM_DEBIAN}")
+            detected_branch="debian"
+            ;;
+        "${SYSTEM_UBUNTU}" | "${SYSTEM_ZORIN}")
+            detected_branch="ubuntu"
+            ;;
+        "${SYSTEM_KALI}")
+            detected_branch="debian"
+            detected_codename="${latest_debian_codename}"
+            ;;
+        "${SYSTEM_LINUX_MINT}")
+            if [[ "${SYSTEM_NAME}" == *"LMDE"* ]]; then
+                detected_branch="debian"
+                detected_codename="$(get_os_release_value DEBIAN_CODENAME)"
+            else
+                detected_branch="ubuntu"
+                detected_codename="$(get_os_release_value UBUNTU_CODENAME)"
+            fi
+            ;;
+        "${SYSTEM_RASPBERRY_PI_OS}")
+            case "${DEVICE_ARCH_RAW}" in
+            x86_64 | aarch64)
+                detected_branch="debian"
+                ;;
+            *)
+                # 注：自 Docker 29 版本起将不再提供此分支仓库
+                detected_branch="raspbian"
+                ;;
+            esac
+            ;;
+        # "${SYSTEM_KYLIN_DESKTOP}")
+        #     SOURCE_BRANCH="ubuntu"
+        #     case "${SYSTEM_VERSION_ID_MAJOR}" in
+        #     "v10")
+        #         detected_codename="focal"
+        #         ;;
+        #     "v11")
+        #         detected_codename="noble"
+        #         ;;
+        #     *)
+        #         detected_codename="noble"
+        #         ;;
+        #     esac
+        #     ;;
+        "${SYSTEM_OPENKYLIN}")
+            detected_branch="debian"
+            detected_codename="${latest_debian_codename}"
+            ;;
+        *)
+            # 其余 Debian 系衍生操作系统
+            function lookup_docker_branch_by_codename() {
+                # 注：需要定期维护
+                case "$1" in
+                "trixie" | "bookworm" | "bullseye" | "buster" | "stretch" | "jessie" | "wheezy")
+                    # https://download.docker.com/linux/debian/dists
+                    echo 'debian'
+                    ;;
+                "stonking" | "resolute" | "questing" | "plucky" | "oracular" | "noble" | "mantic" | "lunar" | "kinetic" | "jammy" | "impish" | "hirsute" | "groovy" | "focal" | "eoan" | "disco" | "cosmic" | "bionic" | "artful" | "zesty" | "yakkety" | "xenial" | "trusty")
+                    # https://download.docker.com/linux/ubuntu/dists
+                    echo 'ubuntu'
+                    ;;
+                *)
+                    echo ''
+                    ;;
+                esac
+            }
+            local system_codename="${SYSTEM_VERSION_CODENAME}"
+            local ubuntu_codename="$(get_os_release_value UBUNTU_CODENAME)"
+            [[ -z "${DEBIAN_CODENAME}" && "${ubuntu_codename}" ]] && system_codename="${ubuntu_codename}"
+            local system_branch="$(lookup_docker_branch_by_codename "${system_codename}")"
+            if [[ "${system_branch}" ]]; then
+                detected_branch="${system_branch}"
+                detected_codename="${system_codename}"
+            else
+                detected_branch="debian"
+                detected_codename="bookworm"
+            fi
+            ;;
+        esac
+        if [[ -z "${SOURCE_BRANCH}" ]]; then
+            SOURCE_BRANCH="${detected_branch}"
+        fi
+        ## 处理版本代号
+        if [[ -z "${SOURCE_BRANCH_CODENAME}" ]]; then
+            SOURCE_BRANCH_CODENAME="${detected_codename}"
+        fi
+
+        ## ----- 配置软件源 -----
+        # 处理 GPG 密钥
         local file_keyring="/etc/apt/keyrings/docker.asc"
         apt-key del 9DC8 5822 9FC7 DD38 854A E2D8 8D81 803C 0EBF CD88 >/dev/null 2>&1 # 删除旧的密钥
         [ -f "${file_keyring}" ] && rm -rf $file_keyring
@@ -1212,134 +1235,191 @@ function configure_docker_ce_mirror() {
             output_error "$(msg "error.downloadGPG")"
         fi
         chmod a+r $file_keyring
-        ## 添加源
+        # 添加源
         [ -d "${Dir_AptAdditionalSources}" ] || mkdir -p $Dir_AptAdditionalSources
         if [[ "${USE_DEB822_FORMAT}" == "true" ]]; then
             echo "Types: deb
 URIs: ${WEB_PROTOCOL}://${SOURCE}/linux/${SOURCE_BRANCH}
-Suites: ${DEBIAN_CODENAME:-${SOURCE_BRANCH_CODENAME:-${SYSTEM_VERSION_CODENAME}}}
+Suites: ${SOURCE_BRANCH_CODENAME:-${SYSTEM_VERSION_CODENAME}}
 Components: stable
 Architectures: $(dpkg --print-architecture)
 Signed-By: ${file_keyring}" >$File_DockerSources
         else
-            local apt_source_content="deb [arch=$(dpkg --print-architecture) signed-by=${file_keyring}] ${WEB_PROTOCOL}://${SOURCE}/linux/${SOURCE_BRANCH} ${DEBIAN_CODENAME:-${SOURCE_BRANCH_CODENAME:-${SYSTEM_VERSION_CODENAME}}} stable"
+            local apt_source_content="deb [arch=$(dpkg --print-architecture) signed-by=${file_keyring}] ${WEB_PROTOCOL}://${SOURCE}/linux/${SOURCE_BRANCH} ${SOURCE_BRANCH_CODENAME:-${SYSTEM_VERSION_CODENAME}} stable"
             echo "${apt_source_content}" | tee $File_DockerSourceList >/dev/null 2>&1
         fi
         commands+=("apt-get update")
         ;;
+
+    ## RedHat 系
     "${SYSTEM_REDHAT}" | "${SYSTEM_OPENEULER}" | "${SYSTEM_OPENCLOUDOS}" | "${SYSTEM_ANOLISOS}" | "${SYSTEM_TENCENTOS}" | "${SYSTEM_KYLIN_SERVER}")
+        # 处理版本号
+        if [[ -z "${SOURCE_BRANCH_VERSION}" ]]; then
+            local detected_version
+            case "${SYSTEM_JUDGMENT}" in
+            "${SYSTEM_RHEL}" | "${SYSTEM_CENTOS}" | "${SYSTEM_CENTOS_STREAM}" | "${SYSTEM_ALMALINUX}" | "${SYSTEM_ROCKY}" | "${SYSTEM_ORACLE}")
+                detected_version="${SYSTEM_VERSION_ID_MAJOR}"
+                ;;
+            "${SYSTEM_FEDORA}")
+                detected_version="" # 为空时不替换，使用默认 $releasever
+                ;;
+            "${SYSTEM_OPENCLOUDOS}" | "${SYSTEM_ANOLISOS}")
+                case "${SYSTEM_VERSION_ID_MAJOR}" in
+                7 | 8)
+                    detected_version="${SYSTEM_VERSION_ID_MAJOR}"
+                    ;;
+                9 | 23)
+                    detected_version="10"
+                    ;;
+                *)
+                    detected_version="10"
+                    ;;
+                esac
+                ;;
+            "${SYSTEM_OPENEULER}")
+                if [ -s "${File_HuaweiCloudEulerOSRelease}" ]; then
+                    # Huawei Cloud EulerOS
+                    case "${SYSTEM_VERSION_ID_MAJOR}" in
+                    1)
+                        detected_version="8" # openEuler 20
+                        ;;
+                    2)
+                        detected_version="9" # openEuler 22
+                        ;;
+                    3)
+                        detected_version="10"
+                        ;;
+                    *)
+                        detected_version="10"
+                        ;;
+                    esac
+                else
+                    # openEuler
+                    if [[ "${SYSTEM_VERSION_ID_MAJOR}" -ge 22 ]]; then
+                        detected_version="10"
+                    else
+                        detected_version="8"
+                    fi
+                fi
+                ;;
+            "${SYSTEM_KYLIN_SERVER}")
+                case "${SYSTEM_VERSION_ID_MAJOR}" in
+                "V10")
+                    detected_version="8"
+                    ;;
+                "V11")
+                    detected_version="10"
+                    ;;
+                *)
+                    detected_version="10"
+                    ;;
+                esac
+                ;;
+            *)
+                ## 兼容处理版本号
+                case "${SYSTEM_VERSION_ID_MAJOR}" in
+                7 | 8 | 9 | 10 | 11)
+                    detected_version="${SYSTEM_VERSION_ID_MAJOR}"
+                    ;;
+                *)
+                    ## 默认版本号
+                    local kernel="$(uname -r)"
+                    if [[ "${kernel%%.*}" -ge 6 ]]; then
+                        detected_version="10"
+                    else
+                        detected_version="8"
+                    fi
+                    ;;
+                esac
+                ;;
+            esac
+            ## TencentOS Server
+            if [ -s "${File_TencentOSServerRelease}" ]; then
+                case "${SYSTEM_VERSION_ID_MAJOR}" in
+                4)
+                    detected_version="9"
+                    ;;
+                3)
+                    detected_version="8"
+                    ;;
+                2)
+                    detected_version="7"
+                    ;;
+                esac
+            fi
+            ## Alibaba Cloud Linux
+            if [ -s "${File_AnolisOSRelease}" ] && [ -s "${File_AlibabaCloudLinuxRelease}" ]; then
+                case "${SYSTEM_VERSION_ID_MAJOR}" in
+                3)
+                    detected_version="8"
+                    ;;
+                2)
+                    detected_version="7"
+                    ;;
+                esac
+            fi
+
+            SOURCE_BRANCH_VERSION="${detected_version}"
+        fi
+        ## 定义软件源仓库
+        if [[ -z "${SOURCE_BRANCH}" ]]; then
+            case "${SYSTEM_JUDGMENT}" in
+            "${SYSTEM_CENTOS}" | "${SYSTEM_CENTOS_STREAM}")
+                SOURCE_BRANCH="centos"
+                ;;
+            "${SYSTEM_ALMALINUX}")
+                SOURCE_BRANCH="alma"
+                ;;
+            "${SYSTEM_ROCKY}")
+                SOURCE_BRANCH="rocky"
+                ;;
+            "${SYSTEM_ORACLE}")
+                SOURCE_BRANCH="oracle"
+                ;;
+            "${SYSTEM_FEDORA}")
+                SOURCE_BRANCH="fedora"
+                ;;
+            *)
+                SOURCE_BRANCH="rhel"
+                ;;
+            esac
+            case "${SOURCE_BRANCH_VERSION}" in
+            7)
+                SOURCE_BRANCH="centos"
+                ;;
+            8)
+                [[ "${SOURCE_BRANCH}" == "centos" ]] && SOURCE_BRANCH="rhel"
+                ;;
+            esac
+        fi
+
+        ## ----- 配置软件源 -----
+        # 添加源
         local repo_file_url="${WEB_PROTOCOL}://${SOURCE}/linux/${SOURCE_BRANCH}/docker-ce.repo"
         local package_manager="$(get_package_manager)"
-        case "${SYSTEM_VERSION_ID_MAJOR}" in
-        7)
-            yum-config-manager -y --add-repo "${repo_file_url}"
-            ;;
-        *)
-            if [[ "${SYSTEM_JUDGMENT}" == "${SYSTEM_FEDORA}" ]]; then
-                dnf-3 config-manager -y --add-repo "${repo_file_url}"
+        if [[ "${package_manager}" == "dnf" ]]; then
+            if command_exists dnf5; then
+                dnf5 -y config-manager addrepo --overwrite --from-repofile="${repo_file_url}"
             else
-                if [[ "${package_manager}" == "dnf" ]]; then
-                    dnf config-manager -y --add-repo "${repo_file_url}"
-                else
-                    yum-config-manager -y --add-repo "${repo_file_url}"
-                fi
+                dnf config-manager -y --add-repo "${repo_file_url}"
             fi
-            ;;
-        esac
+        else
+            yum-config-manager -y --add-repo "${repo_file_url}"
+        fi
+        # 修改源
         sed -e "s|https://download.docker.com|${WEB_PROTOCOL}://${SOURCE}|g" \
             -e "s|http[s]\?://.*/linux/${SOURCE_BRANCH}/|${WEB_PROTOCOL}://${SOURCE}/linux/${SOURCE_BRANCH}/|g" \
             -i \
             $File_DockerRepo
-        ## 处理版本号
         if [[ "${SOURCE_BRANCH_VERSION}" ]]; then
-            # 指定版本
             sed -e "s|\$releasever|${SOURCE_BRANCH_VERSION}|g" \
                 -i \
                 $File_DockerRepo
-            commands+=("${package_manager} makecache")
-        elif [[ "${SYSTEM_JUDGMENT}" != "${SYSTEM_FEDORA}" ]]; then
-            # 兼容处理
-            local target_version
-            case "${SYSTEM_VERSION_ID_MAJOR}" in
-            7 | 8 | 9 | 10)
-                target_version="${SYSTEM_VERSION_ID_MAJOR}"
-                ;;
-            *)
-                target_version="8" # 注：部分系统使用9版本分支会有兼容性问题
-                ## 适配国产操作系统
-                # OpenCloudOS、Anolis OS 的 23 版本
-                if [[ "${SYSTEM_JUDGMENT}" == "${SYSTEM_OPENCLOUDOS}" || "${SYSTEM_JUDGMENT}" == "${SYSTEM_ANOLISOS}" ]]; then
-                    if [[ "${SYSTEM_VERSION_ID_MAJOR}" == 23 ]]; then
-                        target_version="9"
-                    fi
-                fi
-                if [[ "${SYSTEM_JUDGMENT}" == "${SYSTEM_OPENEULER}" ]]; then
-                    if [ -s "${File_HuaweiCloudEulerOSRelease}" ]; then
-                        # Huawei Cloud EulerOS
-                        case "${SYSTEM_VERSION_ID_MAJOR}" in
-                        1)
-                            target_version="8" # openEuler 20
-                            ;;
-                        2)
-                            target_version="9" # openEuler 22
-                            ;;
-                        esac
-                    else
-                        # openEuler
-                        if [[ "${SYSTEM_VERSION_ID_MAJOR}" -ge 24 ]]; then
-                            target_version="10"
-                        elif [[ "${SYSTEM_VERSION_ID_MAJOR}" -gt 22 ]]; then
-                            target_version="9"
-                        fi
-                    fi
-                fi
-                # TencentOS Server
-                if [ -s "${File_TencentOSServerRelease}" ]; then
-                    case "${SYSTEM_VERSION_ID_MAJOR}" in
-                    4)
-                        target_version="9"
-                        ;;
-                    3)
-                        target_version="8"
-                        ;;
-                    2)
-                        target_version="7"
-                        ;;
-                    esac
-                fi
-                # Alibaba Cloud Linux
-                if [ -s "${File_AnolisOSRelease}" ] && [ -s "${File_AlibabaCloudLinuxRelease}" ]; then
-                    case "${SYSTEM_VERSION_ID_MAJOR}" in
-                    3)
-                        target_version="8"
-                        ;;
-                    2)
-                        target_version="7"
-                        ;;
-                    esac
-                fi
-                if [[ "${SYSTEM_JUDGMENT}" == "${SYSTEM_KYLIN_SERVER}" ]]; then
-                    case "${SYSTEM_VERSION_ID_MAJOR}" in
-                    "V10")
-                        target_version="8"
-                        ;;
-                    "V11")
-                        target_version="10"
-                        ;;
-                    *)
-                        target_version="10"
-                        ;;
-                    esac
-                fi
-                ;;
-            esac
-            sed -e "s|\$releasever|${target_version}|g" \
-                -i \
-                $File_DockerRepo
-            commands+=("${package_manager} makecache")
         fi
+        commands+=("${package_manager} makecache")
         ;;
     esac
+
     if [[ "${PURE_MODE}" == "true" ]]; then
         local exec_cmd=""
         for cmd in "${commands[@]}"; do
@@ -1831,17 +1911,14 @@ function check_installed_result() {
 
 ## 选择系统包管理器
 function get_package_manager() {
-    local command="yum"
+    local command="dnf"
     case "${SYSTEM_JUDGMENT}" in
-    "${SYSTEM_RHEL}" | "${SYSTEM_CENTOS_STREAM}" | "${SYSTEM_ROCKY}" | "${SYSTEM_ALMALINUX}" | "${SYSTEM_ORACLE}")
+    "${SYSTEM_RHEL}" | "${SYSTEM_CENTOS}" | "${SYSTEM_CENTOS_STREAM}" | "${SYSTEM_ROCKY}" | "${SYSTEM_ALMALINUX}" | "${SYSTEM_ORACLE}")
         case "${SYSTEM_VERSION_ID_MAJOR}" in
-        9 | 10)
-            command="dnf"
+        7 | 8)
+            command="yum"
             ;;
         esac
-        ;;
-    "${SYSTEM_FEDORA}" | "${SYSTEM_OPENEULER}" | "${SYSTEM_OPENCLOUDOS}" | "${SYSTEM_ANOLISOS}" | "${SYSTEM_TENCENTOS}" | "${SYSTEM_KYLIN_SERVER}")
-        command="dnf"
         ;;
     esac
     echo "${command}"
@@ -1854,73 +1931,93 @@ function interactive_select_list() {
     local message="${2}"
     local selected=0
     local start=0
-    local page_size=$(($(tput lines 2>/dev/null) - 3))
+    local term_lines=$(tput lines 2>/dev/null)
+    [[ "${term_lines}" =~ ^[0-9]+$ ]] || term_lines=24
+    local page_size=$((term_lines - 3))
+    [ "${page_size}" -lt 1 ] && page_size=1
     if [[ "${3}" ]]; then
         eval "__labels=(\"\${${3}[@]}\")"
     fi
-    function clear_menu() {
-        tput rc 2>/dev/null
-        for ((i = 0; i < ${#__values[@]} + 1; i++)); do
-            echo -e "\r\033[K"
-        done
-        tput rc 2>/dev/null
-    }
+    local total=${#__values[@]}
+    local prev_selected=-1
+    local prev_start=-1
+    local key
+    local esc=$'\033'
+    local msg_text
+    printf -v msg_text '%b' "${message}"
+    local -a msg_rows=()
+    mapfile -t msg_rows <<<"${msg_text}"
+    local head=${#msg_rows[@]}
+    local -a prev_rows=()
+    local saved_tty="$(stty -g 2>/dev/null)"
     function cleanup() {
-        clear_menu
-        tput rc 2>/dev/null
+        [[ "${saved_tty}" ]] && stty "${saved_tty}" 2>/dev/null
+        printf '\033[?2026l'
         tput cnorm 2>/dev/null
         tput rmcup 2>/dev/null
         echo -e "\n\033[1;44m $(msg "interaction.common.tip") \033[0m \033[31m$(msg "interaction.common.operationCanceled")\033[0m\n"
         exit 130
     }
     function draw_menu() {
-        tput clear 2>/dev/null
-        tput cup 0 0 2>/dev/null
-        echo -e "${message}"
+        [ "${selected}" -eq "${prev_selected}" ] && [ "${start}" -eq "${prev_start}" ] && return
         local end=$((start + page_size - 1))
-        local label
-        if [ $end -ge ${#__values[@]} ]; then
-            end=${#__values[@]}-1
-        fi
-        for ((i = start; i <= end; i++)); do
-            if [[ "${__labels[$i]}" ]]; then
-                label="${__labels[$i]}"
-            else
-                label="${__values[$i]}"
-            fi
-            if [ "$i" -eq "${selected}" ]; then
-                echo -e "\e[34;4m➤ ${label}\e[0m"
-            else
-                echo -e "  ${label}"
+        [ "${end}" -ge "${total}" ] && end=$((total - 1))
+        local count=$((end - start + 1))
+        local scroll=$((head + count - term_lines + 1))
+        [ "${scroll}" -lt 0 ] && scroll=0
+        local frame="${esc}[?2026h"
+        local i row text
+        for ((i = 0; i < head; i++)); do
+            row=$((i - scroll))
+            [ "${row}" -lt 0 ] && continue
+            text="${msg_rows[$i]}"
+            if [[ "${prev_rows[$row]}" != "${text}" ]]; then
+                frame+="${esc}[$((row + 1));1H${esc}[K${text}"
+                prev_rows[$row]="${text}"
             fi
         done
-    }
-    function read_key() {
-        IFS= read -rsn1 key
-        if [[ $key == $'\x1b' ]]; then
-            IFS= read -rsn2 key
-            key="$key"
-        fi
-        echo "$key"
+        for ((i = start; i <= end; i++)); do
+            row=$((head + i - start - scroll))
+            if [[ "${__labels[$i]}" ]]; then
+                text="${__labels[$i]}"
+            else
+                text="${__values[$i]}"
+            fi
+            if [ "$i" -eq "${selected}" ]; then
+                text="${esc}[34;4m➤ ${text}${esc}[0m"
+            else
+                text="  ${text}"
+            fi
+            if [[ "${prev_rows[$row]}" != "${text}" ]]; then
+                frame+="${esc}[$((row + 1));1H${esc}[K${text}"
+                prev_rows[$row]="${text}"
+            fi
+        done
+        frame+="${esc}[$((head + count - scroll + 1));1H${esc}[?2026l"
+        printf '%s' "${frame}"
+        prev_selected=${selected}
+        prev_start=${start}
     }
     tput smcup 2>/dev/null
-    tput sc 2>/dev/null
     tput civis 2>/dev/null
     trap "cleanup" INT TERM
     draw_menu
     while true; do
-        key=$(read_key)
-        case "$key" in
+        IFS= read -rsn1 key
+        if [[ "${key}" == $'\x1b' ]]; then
+            IFS= read -rsn2 key
+        fi
+        case "${key}" in
         "[A" | "w" | "W")
             if [ "${selected}" -gt 0 ]; then
                 selected=$((selected - 1))
-                if [ "${selected}" -lt "$start" ]; then
+                if [ "${selected}" -lt "${start}" ]; then
                     start=$((start - 1))
                 fi
             fi
             ;;
         "[B" | "s" | "S")
-            if [ "${selected}" -lt $((${#__values[@]} - 1)) ]; then
+            if [ "${selected}" -lt $((total - 1)) ]; then
                 selected=$((selected + 1))
                 if [ "${selected}" -ge $((start + page_size)) ]; then
                     start=$((start + 1))
@@ -1928,13 +2025,13 @@ function interactive_select_list() {
             fi
             ;;
         "")
-            tput rmcup
             break
             ;;
         *) ;;
         esac
         draw_menu
     done
+    trap - INT TERM
     tput cnorm 2>/dev/null
     tput rmcup 2>/dev/null
     _SELECT_RESULT="${__values[${selected}]}"
@@ -1949,77 +2046,77 @@ function interactive_select_boolean() {
     local message="$1"
     local positive_title="${2:-"$(msg "interaction.common.yes")"}"
     local negative_title="${3:-"$(msg "interaction.common.no")"}"
-    local menu_height=3
-    local original_line
-    function store_position() {
-        original_line=$(tput lines 2>/dev/null)
-    }
-    function clear_menu() {
-        for ((i = 0; i < $menu_height; i++)); do
-            tput cuu1 2>/dev/null
-            tput el 2>/dev/null
-        done
-    }
+    local bool_final=0
+    local bool_drawn=0
+    local clear_seq="$(tput cuu1 2>/dev/null)$(tput el 2>/dev/null)"
+    local key
+    local saved_tty="$(stty -g 2>/dev/null)"
     function cleanup() {
-        clear_menu
+        [[ "${saved_tty}" ]] && stty "${saved_tty}" 2>/dev/null
+        printf '\033[?2026l'
+        printf '%b' "${clear_seq}${clear_seq}${clear_seq}"
         tput cnorm 2>/dev/null
         echo -e "\n\033[1;44m $(msg "interaction.common.tip") \033[0m \033[31m$(msg "interaction.common.operationCanceled")\033[0m\n"
         exit 130
     }
     function draw_menu() {
-        echo -e "╭─ ${message}"
-        echo -e "│"
-        if [ "${selected}" -eq 0 ]; then
-            echo -e "╰─ \033[34m●\033[0m ${positive_title}\033[2m / ○ ${negative_title}\033[0m"
+        local frame='\033[?2026h'
+        local choice
+        if [ "${bool_drawn}" -eq 1 ]; then
+            frame+="${clear_seq}${clear_seq}${clear_seq}"
+        fi
+        if [ "${bool_final}" -eq 1 ]; then
+            if [ "${selected}" -eq 0 ]; then
+                choice="╰─ \033[32m●\033[0m \033[1m${positive_title}\033[0m\033[2m / ○ ${negative_title}\033[0m"
+            else
+                choice="╰─ \033[2m○ ${positive_title} / \033[0m\033[32m●\033[0m \033[1m${negative_title}\033[0m"
+            fi
         else
-            echo -e "╰─ \033[2m○ ${positive_title} / \033[0m\033[34m●\033[0m ${negative_title}"
+            if [ "${selected}" -eq 0 ]; then
+                choice="╰─ \033[34m●\033[0m ${positive_title}\033[2m / ○ ${negative_title}\033[0m"
+            else
+                choice="╰─ \033[2m○ ${positive_title} / \033[0m\033[34m●\033[0m ${negative_title}"
+            fi
         fi
-    }
-    function read_key() {
-        IFS= read -rsn1 key
-        if [[ $key == $'\x1b' ]]; then
-            IFS= read -rsn2 key
-            key="$key"
-        fi
-        echo "$key"
+        frame+='╭─ '"${message}"'\n│\n'"${choice}"'\n\033[?2026l'
+        printf '%b' "${frame}"
+        bool_drawn=1
     }
     tput civis 2>/dev/null
-    store_position
     trap "cleanup" INT TERM
     draw_menu
     while true; do
-        key=$(read_key)
-        case "$key" in
+        IFS= read -rsn1 key
+        if [[ "${key}" == $'\x1b' ]]; then
+            IFS= read -rsn2 key
+        fi
+        case "${key}" in
         "[D" | "a" | "A")
             if [ "${selected}" -gt 0 ]; then
                 selected=$((selected - 1))
-                clear_menu
                 draw_menu
             fi
             ;;
         "[C" | "d" | "D")
             if [ "${selected}" -lt 1 ]; then
                 selected=$((selected + 1))
-                clear_menu
                 draw_menu
             fi
             ;;
         "")
-            clear_menu
             break
             ;;
         *) ;;
         esac
     done
-    echo -e "╭─ ${message}"
-    echo -e "│"
+    bool_final=1
+    draw_menu
     if [ "${selected}" -eq 0 ]; then
-        echo -e "╰─ \033[32m●\033[0m \033[1m${positive_title}\033[0m\033[2m / ○ ${negative_title}\033[0m"
         _SELECT_RESULT="true"
     else
-        echo -e "╰─ \033[2m○ ${positive_title} / \033[0m\033[32m●\033[0m \033[1m${negative_title}\033[0m"
         _SELECT_RESULT="false"
     fi
+    trap - INT TERM
     tput cnorm 2>/dev/null
 }
 
@@ -2186,6 +2283,7 @@ function animate_exec() {
     fi
     tput cnorm 2>/dev/null
     rm -f "${temp_file}"
+    trap - INT TERM
     return $exit_status
 }
 
@@ -2257,6 +2355,7 @@ function msg_pack_zh_hans() {
         ['error.cmd.options.ceRepositoryVersion']='Docker CE 软件源仓库的版本号'
         ['error.cmd.options.version']='版本号'
         ['error.cmd.options.codename']='版本代号'
+        ['error.cmd.options.branchCodename']='仓库版本代号'
         ['error.cmd.options.boolean']=' true 或 false '
         ['error.cmd.options.protocol']=' http 或 https '
         ['error.cmd.options.needProtocol']=' Web 协议(http/https)'
@@ -2267,7 +2366,6 @@ function msg_pack_zh_hans() {
         ['error.unknownSystem']='未知系统'
         ['error.unsupportX86_32']='Docker Engine 不支持安装在 x86_32 架构的环境上！'
         ['error.unknownArch']='未知的系统架构：{}'
-        ['error.unsupportS390x']='请查阅 RHEL 发行版声明以了解 s390x 支持'
         ['error.input']='输入错误，{}！'
         ['error.needRoot']='权限不足，请切换至 root 账户后运行本脚本，切换命令 {}'
         ['error.sync']='{}出错，请先解决系统原有软件源错误以确保 {} 软件包管理工具可用！'
@@ -2329,6 +2427,7 @@ function msg_pack_zh_hans() {
   --source                  指定 Docker CE 软件源地址(域名或IP)         地址
   --source-registry         指定 Docker 镜像仓库地址(域名或IP)          地址
   --branch                  指定 Docker CE 软件源仓库(路径)             仓库名
+  --branch-codename         指定 Docker CE 软件源仓库版本代号           代号名称
   --branch-version          指定 Docker CE 软件源仓库版本               版本号
   --designated-version      指定 Docker Engine 安装版本                 版本号
   --codename                指定 Debian 系操作系统的版本代号            代号名称
@@ -2411,6 +2510,7 @@ function msg_pack_zh_hant() {
         ['error.cmd.options.ceRepositoryVersion']='Docker CE 軟體源倉庫的版本號'
         ['error.cmd.options.version']='版本號'
         ['error.cmd.options.codename']='版本代號'
+        ['error.cmd.options.branchCodename']='倉庫版本代號'
         ['error.cmd.options.boolean']=' true 或 false '
         ['error.cmd.options.protocol']=' http 或 https '
         ['error.cmd.options.needProtocol']=' Web 協定(http/https)'
@@ -2421,7 +2521,6 @@ function msg_pack_zh_hant() {
         ['error.unknownSystem']='未知系統'
         ['error.unsupportX86_32']='Docker Engine 不支援安裝在 x86_32 架構的環境上！'
         ['error.unknownArch']='未知的系統架構：{}'
-        ['error.unsupportS390x']='請查閱 RHEL 發行版宣告以瞭解 s390x 支援'
         ['error.input']='輸入錯誤，{}！'
         ['error.needRoot']='權限不足，請切換至 root 帳戶後執行本腳本，切換指令 {}'
         ['error.sync']='{}出錯，請先解決系統原有軟體源錯誤以確保 {} 軟體包管理工具可用！'
@@ -2483,6 +2582,7 @@ function msg_pack_zh_hant() {
   --source                  指定 Docker CE 軟體源位址(網域名稱或IP)      位址
   --source-registry         指定 Docker 映像倉庫位址 (網域名稱或IP)      位址
   --branch                  指定 Docker CE 軟體源倉庫 (路徑)             倉庫名稱
+  --branch-codename         指定 Docker CE 軟體源倉庫版本代號            代號名稱
   --branch-version          指定 Docker CE 軟體源倉庫版本                版本號
   --designated-version      指定 Docker Engine 安裝版本                  版本號
   --codename                指定 Debian 係作業系統的版本代號             代號名稱
@@ -2491,7 +2591,7 @@ function msg_pack_zh_hant() {
   --install-latest          是否安裝最新版本的 Docker Engine             true 或 false
   --close-firewall          是否關閉防火牆                               true 或 false
   --clean-screen            是否在運行前清除螢幕上的所有內容             true 或 false
-  --lang                    指定腳本輸出的語言                           语言
+  --lang                    指定腳本輸出的語言                           語言
   --only-registry           僅更換映像倉庫模式                           無
   --ignore-backup-tips      忽略覆蓋備份提示                             無
   --pure-mode               純淨模式，精簡列印內容                       無
@@ -2566,6 +2666,7 @@ function msg_pack_en() {
         ['error.cmd.options.ceRepositoryVersion']='Docker CE mirror repository version'
         ['error.cmd.options.version']='version number'
         ['error.cmd.options.codename']='version codename'
+        ['error.cmd.options.branchCodename']='mirror repository version codename'
         ['error.cmd.options.boolean']=' true or false '
         ['error.cmd.options.protocol']=' http or https '
         ['error.cmd.options.needProtocol']=' Web protocol(http/https)'
@@ -2576,7 +2677,6 @@ function msg_pack_en() {
         ['error.unknownSystem']='Unknown system'
         ['error.unsupportX86_32']='Docker Engine does not support installation on x86_32 architecture!'
         ['error.unknownArch']='Unknown system architecture: {}'
-        ['error.unsupportS390x']='Please refer to RHEL distribution announcement for s390x support'
         ['error.input']='Input error, {}!'
         ['error.needRoot']='Insufficient privileges, please run this script as root. Switch command: {}'
         ['error.sync']='{} failed. Please fix system software sources (package repositories) so the {} package manager is available!'
@@ -2638,6 +2738,7 @@ function msg_pack_en() {
   --source                  Specify Docker CE mirror address (domain or IP)           address
   --source-registry         Specify Docker Registry mirror address (domain or IP)     address
   --branch                  Specify Docker CE mirror repository (path)                repo name
+  --branch-codename         Specify Docker CE mirror repository codename              codename
   --branch-version          Specify Docker CE mirror repository version               version
   --designated-version      Specify Docker Engine installation version                version
   --codename                Specify Debian-based OS codename                          codename

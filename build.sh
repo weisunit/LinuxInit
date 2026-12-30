@@ -1,55 +1,60 @@
 #!/usr/bin/env bash
-# ==============================================================================
-#  build.sh —— 将 vendor/ 内嵌进主脚本，打包生成可独立分发的 dist 单文件
-#
-#  用法: ./build.sh        （在项目根目录执行）
-#  产物: dist/linux-init.sh —— 单文件，scp 到任意 Linux 机器直接运行
-#
-#  vendor 升级流程（见 vendor/README.md）:
-#    官网重新下载 → sha256 核对 → diff 审查 → 更新 vendor/ → 重新 ./build.sh
-# ==============================================================================
+# 在 macOS 和 Linux 生成相同的单文件，并同步引导中的 SHA256。
 set -euo pipefail
 cd "$(dirname "$0")"
+out=dist/linux-init.sh
+tmp="$(mktemp -d)"
+trap 'rm -rf -- "$tmp"' EXIT
 
-SRC="linux-init.sh"
-OUT="dist/linux-init.sh"
-
-for f in vendor/ChangeMirrors.sh vendor/DockerInstallation.sh "$SRC"; do
-  [[ -f "$f" ]] || { echo "错误: 缺少 $f（请先在项目根目录执行）"; exit 1; }
-done
-
-mkdir -p dist
-
-echo "→ 内嵌 vendor 脚本（base64）..."
-MAIN_B64="$(base64 < vendor/ChangeMirrors.sh | tr -d '\n')"
-DOCKER_B64="$(base64 < vendor/DockerInstallation.sh | tr -d '\n')"
-
-echo "→ 生成 $OUT ..."
-awk -v m="$MAIN_B64" -v d="$DOCKER_B64" '
-  /^VENDOR_MAIN_B64=/   { print "VENDOR_MAIN_B64=\"" m "\""; next }
-  /^VENDOR_DOCKER_B64=/ { print "VENDOR_DOCKER_B64=\"" d "\""; next }
-  { print }
-' "$SRC" > "$OUT"
-chmod +x "$OUT"
-
-# 完整性自检：内嵌副本解包后与 vendor/ 原件逐字节一致
-VERIFY_DIR="$(mktemp -d)"
-trap 'rm -rf "$VERIFY_DIR"' EXIT
-if command -v base64 >/dev/null 2>&1; then
-  if base64 -d "$OUT" >/dev/null 2>&1 || true; then :; fi
-  # 解包验证（macOS 用 -D，GNU 用 -d）
-  if base64 -d < <(grep '^VENDOR_MAIN_B64=' "$OUT" | sed 's/^VENDOR_MAIN_B64="//; s/"$//') > "$VERIFY_DIR/main.sh" 2>/dev/null \
-     || base64 -D < <(grep '^VENDOR_MAIN_B64=' "$OUT" | sed 's/^VENDOR_MAIN_B64="//; s/"$//') > "$VERIFY_DIR/main.sh" 2>/dev/null; then
-    if cmp -s "$VERIFY_DIR/main.sh" vendor/ChangeMirrors.sh; then
-      echo "✓ 内嵌完整性校验通过（ChangeMirrors.sh 逐字节一致）"
-    else
-      echo "错误: 内嵌副本与 vendor/ 原件不一致！"; exit 1
-    fi
+hash() {
+  if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | awk '{print $1}'
+}
+compare_files() {
+  if command -v cmp >/dev/null; then
+    cmp "$1" "$2"
   else
-    echo "警告: 跳过内嵌解包校验（当前环境 base64 解码不可用）"
+    [[ -f "$1" && -f "$2" && "$(hash "$1")" == "$(hash "$2")" ]]
   fi
-fi
-
-echo
-echo "已生成: $OUT ($(wc -c < "$OUT" | tr -d ' ') bytes)"
-echo "SHA256: $( (shasum -a 256 "$OUT" 2>/dev/null || sha256sum "$OUT") | awk '{print $1}')"
+}
+encode() {
+  local file="vendor/$1.sh" digest
+  digest="$(hash "$file")"
+  grep -F "$1.sh" vendor/README.md | grep -Fq "$digest" || {
+    echo "vendor 摘要和版本表不一致: $file" >&2; exit 1
+  }
+  bash -n "$file"
+  base64 < "$file" | tr -d '\n' > "$tmp/$1"
+}
+verify() {
+  local name="$1" key="$2"
+  sed -n "s/^${key}=\"\\([^\"]*\\)\"$/\\1/p" "$tmp/main" > "$tmp/b64"
+  base64 -d < "$tmp/b64" > "$tmp/raw" 2>/dev/null || base64 -D < "$tmp/b64" > "$tmp/raw"
+  compare_files "vendor/$name.sh" "$tmp/raw"
+}
+encode ChangeMirrors
+encode DockerInstallation
+# 将长 Base64 行放在文件中传递，避免 Linux 的单个 argv 长度限制。
+awk -v dir="$tmp" '
+  function embed(key,name,  data,file) {
+    file=dir "/" name
+    if ((getline data < file) != 1) exit 1
+    close(file)
+    print key "=\"" data "\""
+  }
+  /^VENDOR_MAIN_B64=/   {embed("VENDOR_MAIN_B64","ChangeMirrors"); next}
+  /^VENDOR_DOCKER_B64=/ {embed("VENDOR_DOCKER_B64","DockerInstallation"); next}
+  {print}
+' linux-init.sh > "$tmp/main"
+bash -n "$tmp/main"
+verify ChangeMirrors VENDOR_MAIN_B64
+verify DockerInstallation VENDOR_DOCKER_B64
+digest="$(hash "$tmp/main")"
+sed "s/^DIST_SHA256=.*/DIST_SHA256=\"$digest\"/" init.sh > "$tmp/init"
+grep -qx "DIST_SHA256=\"$digest\"" "$tmp/init"
+bash -n "$tmp/init"
+case "${1:-}" in
+  --check) compare_files "$tmp/main" "$out"; compare_files "$tmp/init" init.sh ;;
+  "") mkdir -p dist; install -m 755 "$tmp/main" "$out"; install -m 644 "$tmp/init" init.sh ;;
+  *) echo "用法: ./build.sh [--check]" >&2; exit 1 ;;
+esac
+echo "两个 vendor 均已校验，$out SHA256 $digest"
