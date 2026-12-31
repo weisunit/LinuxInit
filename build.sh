@@ -41,11 +41,21 @@ awk -v dir="$tmp" '
     close(file)
     print key "=\"" data "\""
   }
+  function library(file,  line,rc) {
+    while ((rc=getline line < file)>0) print line
+    close(file)
+    if (rc<0) exit 1
+  }
+  /^# shellcheck source=lib\// {next}
+  /^source .*\/lib\/panel\.sh"/ {library("lib/panel.sh"); next}
+  /^source .*\/lib\/guide\.sh"/ {library("lib/guide.sh"); next}
   /^VENDOR_MAIN_B64=/   {embed("VENDOR_MAIN_B64","ChangeMirrors"); next}
   /^VENDOR_DOCKER_B64=/ {embed("VENDOR_DOCKER_B64","DockerInstallation"); next}
   {print}
 ' linux-init.sh > "$tmp/main"
 bash -n "$tmp/main"
+grep -q '^step_14()' "$tmp/main"
+grep -q '^choose_profile()' "$tmp/main"
 verify ChangeMirrors VENDOR_MAIN_B64
 verify DockerInstallation VENDOR_DOCKER_B64
 digest="$(hash "$tmp/main")"

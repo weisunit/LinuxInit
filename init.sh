@@ -6,11 +6,11 @@ set +x
 set -u
 umask 077
 REPO=weisunit/LinuxInit
-DIST_SHA256="1e710198339c6835ba09f97929497642eaf4f5e0e7cfd092211c45972e3d2e9b"
+DIST_SHA256="4c4c2145484998df24b3bc8dbe004a8669c005bfbfff78211e18d26d2b86a1c9"
 TAG="${LINUX_INIT_VERSION:-main}"
 DEST="${LINUX_INIT_DEST:-$HOME/linux-init.sh}"
 EXPECTED="${LINUX_INIT_SHA256:-$DIST_SHA256}"
-export -n LINUX_INIT_USER_PASSWORD
+export -n LINUX_INIT_USER_PASSWORD LINUX_INIT_PANEL_PASSWORD
 
 abort() { printf '[FAIL] %s\n' "$*" >&2; exit 1; }
 [[ "$TAG" =~ ^[a-zA-Z0-9_][-a-zA-Z0-9_./]*$ && "$TAG" != *..* ]] || abort "无效版本"
@@ -57,7 +57,7 @@ download || abort "下载或校验失败，原文件已保留。请核对引导�
 # 下载引导本身需联网，但只读参数不落盘到最终路径，也不提权。
 for arg in "$@"; do
   case "$arg" in
-    --dry-run|--help|-h|--version|-V) bash "$candidate" "$@"; exit $? ;;
+    --check|--dry-run|--help|-h|--version|-V) bash "$candidate" "$@"; exit $? ;;
   esac
 done
 if ! chmod 700 "$candidate" || ! mv -fT -- "$candidate" "$DEST"; then abort "保存脚本失败"; fi
@@ -65,9 +65,10 @@ printf '[ OK ] SHA256 校验通过，已保存到 %s\n' "$DEST" >&2
 cleanup
 trap - EXIT
 if [[ -n "${LINUX_INIT_USER_PASSWORD:-}" ]]; then export LINUX_INIT_USER_PASSWORD; fi
+if [[ -n "${LINUX_INIT_PANEL_PASSWORD:-}" ]]; then export LINUX_INIT_PANEL_PASSWORD; fi
 if (( EUID == 0 )); then exec bash "$DEST" "$@"; fi
 command -v sudo >/dev/null || abort "请切换到 root 后执行 bash $DEST"
-if [[ -n "${LINUX_INIT_USER_PASSWORD:-}" ]]; then
-  exec sudo --preserve-env=LINUX_INIT_USER_PASSWORD bash "$DEST" "$@"
+if [[ -n "${LINUX_INIT_USER_PASSWORD:-}${LINUX_INIT_PANEL_PASSWORD:-}" ]]; then
+  exec sudo --preserve-env=LINUX_INIT_USER_PASSWORD,LINUX_INIT_PANEL_PASSWORD bash "$DEST" "$@"
 fi
 exec sudo bash "$DEST" "$@"

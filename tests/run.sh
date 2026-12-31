@@ -42,7 +42,22 @@ invalid --pubkey-url https://alice@127.0.0.1/keys
 invalid --pubkey-url http://example.org/keys
 invalid --dns 1.1.1.1,
 invalid --timezone ../../etc/passwd
-invalid --force-step 14
+invalid --force-step 15
+invalid --profile unknown
+invalid --profile panel 6
+invalid --profile panel --all
+invalid --profile panel-only --with-docker
+invalid --profile docker --with-1panel
+invalid --panel-port 80
+invalid --panel-port 99999
+invalid --panel-port 12345 --ssh-port 12345
+invalid --panel-user 'bad;id'
+invalid --panel-allow-ip 0.0.0.0/0
+invalid --panel-package /missing/1panel.tar.gz
+invalid --panel-password example
+invalid --panel-password=secret_sentinel
+reject grep -q secret_sentinel "$tmp/out"
+LINUX_INIT_PANEL_PASSWORD='not-valid' invalid --profile panel
 invalid --nvidia-driver '-y'
 invalid --with-cuda=13-x
 invalid --hosts-entry $'10.0.0.2 abc\n10.0.0.1 bad'
@@ -139,3 +154,5 @@ MOCK
 fi
 echo "PASS $count checks ($(uname))"
 bash tests/scheduler.sh
+bash tests/panel.sh
+if command -v python3 >/dev/null; then python3 tests/guide.py; else echo "SKIP 向导终端测试需要 Python 3"; fi

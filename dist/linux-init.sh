@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # ==============================================================================
 #  LinuxInit —— Linux 新装系统通用初始化脚本
-#  版本: 1.1.0    需求文档: v0.8
+#  版本: 1.2.0    需求文档: v0.9
 #
 #  用法: bash linux-init.sh [模块ID...] [选项]     （无参数 = 交互主菜单）
 #  模块: 1=换源 2=更新 3=时区 4=主机名 5=网络 6=防火墙 7=调优 8=软件
-#        9=用户 10=Docker 11=SSH加固 12=NVIDIA 13=报告
+#        9=用户 10=Docker 11=SSH加固 12=NVIDIA 13=报告 14=1Panel
 #
 #  兼容: Debian 11/12/13, Ubuntu 20.04~26.04, Rocky/Alma 8~10, CentOS Stream 9/10,
 #        RHEL 8~10（尽力支持: CentOS 7.9 / RHEL 7 / openEuler 等）
@@ -19,12 +19,12 @@ set -u
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   set +x
   # 避免密码传给包管理器及第三方脚本
-  export -n LINUX_INIT_USER_PASSWORD
+  export -n LINUX_INIT_USER_PASSWORD LINUX_INIT_PANEL_PASSWORD
   PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 fi
 
-SCRIPT_VERSION="1.1.0"
-REQ_DOC_VERSION="v0.8"
+SCRIPT_VERSION="1.2.0"
+REQ_DOC_VERSION="v0.9"
 
 # ---------------------------------------------------------------- 路径与常量
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
@@ -281,7 +281,7 @@ detect_os() {
     PRETTY_NAME="跨平台预览（目标系统运行时检测）"; return 0
   fi
   [[ -r /etc/os-release ]] || die 11 "无法读取 /etc/os-release：不支持的系统"
-  # shellcheck disable=SC1091
+  # shellcheck source=/dev/null
   . /etc/os-release
   OS_ID="${ID:-}"; OS_VER="${VERSION_ID:-}"; OS_VER_MAJOR="${OS_VER%%.*}"
   case "$OS_ID" in
@@ -356,9 +356,573 @@ declare -A MODULE_NAME=(
   [4]="设置主机名"                  [5]="网络配置(多网卡IP/Hosts)" [6]="防火墙与 SELinux"
   [7]="内核参数调优"                [8]="安装常用软件"            [9]="创建用户与sudo"
   [10]="安装 Docker"                [11]="SSH 服务加固"           [12]="NVIDIA 驱动与 CUDA"
-  [13]="汇总报告与收尾"
+  [13]="汇总报告与收尾"              [14]="1Panel 管理面板"
 )
-MODULE_ORDER=(1 2 3 4 5 6 7 8 9 10 11 12 13)
+MODULE_ORDER=(1 2 3 4 5 6 7 8 9 10 11 12 14 13)
+
+#!/usr/bin/env bash
+# LinuxInit 模块 14。固定官方中文稳定包，升级时重新核对所有架构以及安装器接口。
+PANEL_VERSION=v2.6.2
+PANEL_BASE=https://resource.fit2cloud.com/1panel/package/v2/stable
+PANEL_INSTALLER_SHA=3faa744fd158283470b48b3a971dc98cc390c7f291d4287b170416ae862dd28f
+PANEL_PORT="" PANEL_USER=paneladmin PANEL_PACKAGE="" PANEL_ALLOW_IP=""
+PANEL_ARCH="" PANEL_DIGEST="" PANEL_DIR=""
+WITH_PANEL=0 PANEL_FRESH=0 PANEL_CONFIRMED=0
+PANEL_LOGIN_ENTRY="" PANEL_LOGIN_PASSWORD=""
+export -n PANEL_LOGIN_PASSWORD PANEL_LOGIN_ENTRY
+panel_user_ok() { [[ "$1" =~ ^[A-Za-z0-9_]{3,30}$ ]]; }
+
+panel_arch() {
+  case "$1" in
+    x86_64|amd64) PANEL_ARCH=amd64; PANEL_DIGEST=6023a068cc9fff784e0e26347cb44209f151f371fec9cd9483b8f069088de125 ;;
+    arm64|aarch64) PANEL_ARCH=arm64; PANEL_DIGEST=208a347eafeb981ad9eb5cfeb43d7e0523222ec14ac37c4658fb19de642eb31a ;;
+    armv7l) PANEL_ARCH=armv7; PANEL_DIGEST=03bf98aa06c99135056c4bf3e4f0cfa5de3f69112a3b2d863eae19594baaa432 ;;
+    ppc64le) PANEL_ARCH=ppc64le; PANEL_DIGEST=05f7b53faa655700fa956b5465af1b93be06487cc8a04378edf385e386568536 ;;
+    riscv64) PANEL_ARCH=riscv64; PANEL_DIGEST=7ed3095961592cb9f8fec93c7d7c710c052416950b92542a5fc26221f6fbb095 ;;
+    s390x) PANEL_ARCH=s390x; PANEL_DIGEST=578d16fd3e842d94d3f9b7d02cc251f76735c9378f9a9a17e6bb6c2f972c174b ;;
+    *) err "该 CPU 架构没有已校验的 1Panel 安装包"; return 1 ;;
+  esac
+}
+panel_present() {
+  local f
+  for f in /opt/1panel /etc/1panel /usr/{local/,}bin/{1pctl,1panel,1panel-core,1panel-agent} \
+           /{etc,usr/lib}/systemd/system/1panel{,-core,-agent}.service; do
+    [[ -e "$f" || -L "$f" ]] && return 0
+  done
+  command -v 1pctl >/dev/null || command -v 1panel >/dev/null
+}
+panel_services() {
+  systemctl is-active --quiet 1panel-core.service && systemctl is-active --quiet 1panel-agent.service
+}
+panel_password_ok() {
+  # 原始凭据经过上游 1pctl 的 shell 赋值，限制字符以兼容首次启动和重置。
+  [[ "$1" =~ ^[a-zA-Z0-9_!@%,.]{12,30}$ && "$1" =~ [A-Z] && "$1" =~ [a-z] && "$1" =~ [0-9] ]]
+}
+panel_has_tty() { ( : >/dev/tty ) 2>/dev/null; }
+panel_free_port() {
+  local port="$1" listeners
+  valid_port "$port" && [[ "$port" != "${ARG_SSH_PORT:-22222}" ]] || return 1
+  if command -v ss >/dev/null 2>&1; then
+    listeners="$(ss -H -lntu "sport = :$port" 2>/dev/null)" || return 1
+    [[ -z "$listeners" ]]
+  elif [[ -r /proc/net/tcp ]]; then
+    local hex file
+    local -a tables=()
+    for file in /proc/net/{tcp,tcp6,udp,udp6}; do
+      if [[ -r "$file" ]]; then tables+=("$file"); fi
+    done
+    printf -v hex '%04X' "$port"
+    awk -v p="$hex" '$2 ~ (":" p "$") && ($4=="0A" || $4=="07") {exit 1}' "${tables[@]}" 2>/dev/null
+  else
+    # 跨平台只读预演不代表服务器上的端口可用。
+    (( DRY_RUN ))
+  fi
+}
+panel_choose_port() {
+  local port
+  [[ -z "$PANEL_PORT" ]] || return 0
+  for ((port=10086; port<10186; port++)); do
+    if panel_free_port "$port"; then PANEL_PORT="$port"; return 0; fi
+  done
+  err "没有找到可用端口，请通过 --panel-port 指定空闲端口"
+  return 1
+}
+panel_space() {
+  local path="$1" minimum="$2" free
+  free="$(df -Pk "$path" | awk 'NR==2{print int($4/1024)}')"
+  [[ "$free" =~ ^[0-9]+$ && "$free" -ge "$minimum" ]] || {
+    err "$path 空间不足或不可读，建议至少留出 $minimum MiB"; return 1
+  }
+}
+panel_paths_safe() {
+  # 安装器会复制整个语言目录，遇到其他程序的同名文件时不能合并或跟随链接。
+  if [[ -e /usr/local/bin/lang || -L /usr/local/bin/lang ]]; then
+    err "检测到 /usr/local/bin/lang，请先查明来源并备份，已停止以避免覆盖"
+    return 1
+  fi
+}
+panel_preflight() {
+  panel_present && return 0
+  panel_arch "$(uname -m)" && panel_choose_port || return 1
+  panel_paths_safe || return 1
+  if [[ -n "$PANEL_PACKAGE" ]] && ! panel_verify_file "$PANEL_PACKAGE" "$PANEL_DIGEST"; then
+    err "本地包校验失败，请检查架构和版本（$PANEL_ARCH / $PANEL_VERSION）"; return 1
+  fi
+  panel_free_port "$PANEL_PORT" || { err "面板端口 $PANEL_PORT 已用或与 SSH 冲突，请换一个端口"; return 1; }
+  if [[ -z "${LINUX_INIT_PANEL_PASSWORD:-}" ]] && ! panel_has_tty; then
+    err "当前没有终端可显示一次性密码。请用 LINUX_INIT_PANEL_PASSWORD 提供独立的面板密码"
+    return 1
+  fi
+  if [[ -n "$PANEL_ALLOW_IP" ]] && ! panel_firewall >/dev/null; then
+    err "未检测到运行中的 firewalld 或 UFW，不会替你开启防火墙。请去掉 --panel-allow-ip 并手工配置访问控制"
+    return 1
+  fi
+  panel_space "$VENDOR_TMP" 512 || return 1
+  panel_space /usr/local 512 || return 1
+  panel_space / 1024 || return 1
+  if [[ -d /opt ]]; then panel_space /opt 1024 || return 1; fi
+}
+panel_firewall() {
+  if command -v firewall-cmd >/dev/null && systemctl is-active --quiet firewalld; then
+    echo firewalld
+  elif command -v ufw >/dev/null && LC_ALL=C ufw status 2>/dev/null | grep -q '^Status: active'; then
+    echo ufw
+  else
+    return 1
+  fi
+}
+panel_allow_client() {
+  local backend zone nic rule
+  [[ -n "$PANEL_ALLOW_IP" ]] || return 0
+  backend="$(panel_firewall)" || return 1
+  if [[ "$backend" == ufw ]]; then
+    run_cmd ufw allow proto tcp from "$PANEL_ALLOW_IP" to any port "$PANEL_PORT"
+  else
+    nic="$(session_nic || true)"
+    zone=""
+    if [[ -n "$nic" ]]; then zone="$(firewall-cmd --get-zone-of-interface="$nic" 2>/dev/null)" || zone=""; fi
+    [[ -n "$zone" && "$zone" != "no zone" ]] || zone="$(firewall-cmd --get-default-zone)" || return 1
+    rule="rule family=\"ipv4\" source address=\"$PANEL_ALLOW_IP/32\" port port=\"$PANEL_PORT\" protocol=\"tcp\" accept"
+    run_cmd firewall-cmd --zone="$zone" --permanent --add-rich-rule="$rule" &&
+      run_cmd firewall-cmd --zone="$zone" --add-rich-rule="$rule"
+  fi
+}
+
+panel_require_tools() {
+  local ip_pkg=iproute which_pkg=which
+  local -a deps=()
+  if [[ "$OS_FAMILY" == debian ]]; then ip_pkg=iproute2; which_pkg=debianutils; fi
+  command -v ss >/dev/null || deps+=("$ip_pkg")
+  command -v tar >/dev/null || deps+=(tar)
+  command -v gzip >/dev/null || deps+=(gzip)
+  command -v which >/dev/null || deps+=("$which_pkg")
+  command -v curl >/dev/null || deps+=(curl)
+  if [[ -z "$PANEL_PACKAGE" && ! -s /etc/ssl/certs/ca-certificates.crt && ! -s /etc/pki/tls/certs/ca-bundle.crt ]]; then
+    deps+=(ca-certificates)
+  fi
+  if (( ${#deps[@]} )); then run_cmd "$PKG" install -y "${deps[@]}" || return 1; fi
+  command -v sha256sum >/dev/null && command -v curl >/dev/null && command -v ss >/dev/null
+}
+panel_verify_file() {
+  local sum
+  sum="$(sha256sum < "$1")" || return 1
+  [[ "${sum%% *}" == "$2" ]]
+}
+
+panel_extract() {
+  local base="1panel-$PANEL_VERSION-linux-$PANEL_ARCH" archive="$VENDOR_TMP/1panel.tar.gz"
+  PANEL_DIR="$VENDOR_TMP/$base"
+  if [[ -n "$PANEL_PACKAGE" ]]; then
+    cp -- "$PANEL_PACKAGE" "$archive" || return 1
+  else
+    info "正在从 1Panel 官方下载 $PANEL_VERSION（$PANEL_ARCH），请稍候…"
+    curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 12 --retry 2 \
+      --max-time 600 -o "$archive" "$PANEL_BASE/$PANEL_VERSION/release/$base.tar.gz" || {
+        err "下载失败。可从官方取得 $base.tar.gz 后用 --panel-package 指定本地文件"; return 1
+      }
+  fi
+  panel_verify_file "$archive" "$PANEL_DIGEST" || { err "1Panel 安装包 SHA256 不匹配，未解压或执行"; return 1; }
+  tar --no-same-owner -xzf "$archive" -C "$VENDOR_TMP" || return 1
+  panel_verify_file "$PANEL_DIR/install.sh" "$PANEL_INSTALLER_SHA" || {
+    err "1Panel 安装脚本与已适配版本不一致，停止安装"; return 1
+  }
+  ok "官方安装包及安装器校验通过"
+}
+
+# 只对经过双重校验的 v2.6.2 临时副本进行适配。上游的 Docker、防火墙和结果打印
+# 由 LinuxInit 负责。私密字段从标准输入传入，不能出现在命令行、tee 或上游的安装日志里。
+panel_prepare_installer() {
+  local src="$PANEL_DIR/install.sh" out="$PANEL_DIR/linuxinit-install.sh"
+  printf 'cn\n' > "$PANEL_DIR/.selected_edition" || return 1
+  awk '
+    /^CONFIG_PASSWORD=/ {print "IFS= read -r CONFIG_PASSWORD || exit 1"; pw++; next}
+    /^CONFIG_ENTRANCE=/ {print "IFS= read -r CONFIG_ENTRANCE || exit 1"; entry++; next}
+    /^    (Install_Docker|Set_Firewall|Show_Result|Get_Ip)$/ {skip++; next}
+    /^        rm -rf \$RUN_BASE_DIR\/\*/ {print "        :"; clean++; next}
+    /log .*TXT_YOUR_PANEL_ENTRANCE/ {next}
+    /^        systemctl start 1panel-agent / {
+      print "        for ((t=0; t<30; t++)); do [[ -s /etc/1panel/.1panel ]] && break; sleep 1; done"
+      print "        [[ -s /etc/1panel/.1panel ]] || exit 1"
+      waitcore++
+    }
+    /^    cp \.\/1pctl / {print "    install -m 700 ./1pctl /usr/local/bin/1pctl || exit 1"; mode++; next}
+    /^    sed -i -e "s#ORIGINAL_(PASSWORD|ENTRANCE)=/ {
+      sub(/^    sed -i -e /,"    sed -i -f - /usr/local/bin/1pctl <<< ")
+      sub(/ \/usr\/local\/bin\/1pctl$/, " || exit 1"); fields++
+    }
+    { print }
+    END { if (pw!=1 || entry!=1 || skip!=4 || clean!=1 || fields!=2 || mode!=1 || waitcore!=1) exit 1 }
+  ' "$src" > "$out" && bash -n "$out"
+}
+panel_random() {
+  local value
+  value="$(od -An -N "$1" -tx1 /dev/urandom | tr -d ' \n')" || return 1
+  [[ "${#value}" -eq $((2 * $1)) ]] || return 1
+  printf '%s' "$value"
+}
+panel_install() (
+  umask 077
+  cd "$PANEL_DIR" || exit 1
+  # 以受控环境运行，避免透传系统账户密码、代理凭据或未申请的安装选项。
+  printf '%s\n%s\n' "$1" "$2" | env -i PATH="$PATH" HOME=/root LANG=C TERM=dumb \
+    /bin/bash ./linuxinit-install.sh --non-interactive --lang zh --install-dir /opt \
+    --port "$PANEL_PORT" --username "$PANEL_USER" --install-docker n \
+    --configure-accelerator n --replace-daemon-json n >/dev/null 2>&1
+)
+
+panel_healthy() {
+  local i code
+  for ((i=0; i<15; i++)); do
+    if panel_services && ss -H -ltnp "sport = :$PANEL_PORT" | grep -q '"1panel-core"'; then
+      code="$(curl -q -s --noproxy '*' --max-time 3 -o /dev/null -w '%{http_code}' \
+        --config - <<< "url = \"http://127.0.0.1:$PANEL_PORT/$1\"")" || code=""
+      [[ "$code" =~ ^(2[0-9][0-9]|30[1278])$ ]] && return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+panel_recovery() {
+  info "查看入口与账号：sudo 1pctl user-info"
+  info "重置密码：sudo 1pctl update password"
+  info "查看服务：sudo systemctl status 1panel-core 1panel-agent"
+}
+panel_display() {
+  local host ssh_port ssh_user connection="${SSH_CONNECTION:-}"
+  host="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')"
+  host="${host:-服务器IP}"
+  ssh_port="$(state_get INFO_SSH_PORT)"
+  ssh_port="${ssh_port:-${connection##* }}"
+  ssh_user="$(state_get INFO_SSH_USER)"
+  ssh_user="${ssh_user:-${SUDO_USER:-$(id -un)}}"
+  if panel_has_tty; then
+    {
+      printf '\n=== 1Panel · 请立即保存登录信息，随机密码只显示一次 ===\n'
+      printf '主机地址（仅限可信网络）  http://%s:%s/%s\n管理账号  %s\n' "$host" "$PANEL_PORT" "$1" "$PANEL_USER"
+      if [[ -z "${LINUX_INIT_PANEL_PASSWORD:-}" ]]; then printf '初始密码  %s\n' "$2"; else printf '密码使用你提供的面板密码。\n'; fi
+      printf '\n公网服务器建议从你的电脑建立 SSH 隧道，按实际登录信息替换主机地址和用户名。\n'
+      printf 'ssh -N -L 127.0.0.1:%s:127.0.0.1:%s -p %s %s@服务器地址\n' "$PANEL_PORT" "$PANEL_PORT" "${ssh_port:-22}" "$ssh_user"
+      printf '保持该窗口打开，在浏览器访问 http://127.0.0.1:%s/%s\n\n' "$PANEL_PORT" "$1"
+    } >/dev/tty || warn "无法显示登录信息，请用下方命令查看入口并重置密码"
+  fi
+  info "首次登录后请启用 HTTPS 和两步验证。不要通过公网明文 HTTP 登录"
+  if (( WITH_DOCKER )); then info "部署应用可在面板左侧打开「应用商店」，选择应用后点击安装"; fi
+  panel_recovery
+}
+step_14() {
+  local entry password
+  export -n entry password
+  if panel_present; then
+    panel_recovery
+    if panel_services; then ok "已安装 1Panel，核心和代理服务运行中，保留原有数据、配置和凭据"; return 0; fi
+    err "检测到已有 1Panel 文件或旧版服务，未覆盖安装。请先检查上面的服务和数据目录"
+    return 1
+  fi
+  if [[ "${RUN_STATUS[10]:-}" == failed ]]; then
+    err "Docker 安装失败。解决后重试，或单独选择 14 仅安装面板"; return 1
+  fi
+  if (( ! PANEL_CONFIRMED )); then
+    danger "1Panel 有管理整台服务器的权限。请先限制公网访问 TCP $PANEL_PORT"
+    confirm "确认安装 1Panel 到 /opt/1panel？" n || { STEP_RESULT=skipped; return 0; }
+  fi
+  if ! panel_require_tools || ! panel_extract || ! panel_prepare_installer; then
+    err "未能准备 1Panel 安装环境，请先检查依赖、安装包和剩余空间"
+    return 1
+  fi
+  panel_paths_safe || return 1
+  if panel_present || ! panel_free_port "$PANEL_PORT"; then err "文件或端口状态已变化，为防止覆盖而停止"; return 1; fi
+  entry="$(panel_random 10)" || return 1
+  password="${LINUX_INIT_PANEL_PASSWORD:-}"
+  if [[ -z "$password" ]]; then password="$(panel_random 11)" || return 1; password="Li9!$password"; fi
+  info "正在安装 1Panel 并等待两个服务启动，通常需要几十秒…"
+  if ! panel_install "$entry" "$password" || ! panel_healthy "$entry"; then
+    err "面板未通过安装或本机访问验证，未放行端口。请检查服务状态和 sudo journalctl -u 1panel-core -n 30"
+    panel_recovery
+    return 1
+  fi
+  state_set INFO_PANEL_VERSION "$PANEL_VERSION"
+  state_set INFO_PANEL_PORT "$PANEL_PORT"
+  PANEL_LOGIN_ENTRY="$entry" PANEL_LOGIN_PASSWORD="$password" PANEL_FRESH=1
+  ok "1Panel 核心、代理、TCP $PANEL_PORT 监听和本机页面均已验证"
+  if ! panel_allow_client; then
+    err "面板已安装，但未能完整添加访问规则。请检查防火墙，勿重新安装"
+    return 1
+  fi
+}
+#!/usr/bin/env bash
+# 新手路径只选取必要模块。菜单、CLI 和预演共享场景定义。
+PROFILE="" CHECK_ONLY=0
+show_check() {
+  local PANEL_PORT="$PANEL_PORT" free mem docker_status="未检测到" panel_status="未检测到" fw
+  free="$(df -Pk / 2>/dev/null | awk 'NR==2{printf "%.1f GiB", $4/1048576}')"
+  mem="$(awk '/MemTotal/{printf "%.1f GiB", $2/1048576}' /proc/meminfo 2>/dev/null || true)"
+  if command -v docker >/dev/null; then docker_status="已找到命令"; fi
+  if panel_present; then panel_status="已有安装痕迹，保留现状"; fi
+  printf '\n  %s · %s\n  可用磁盘 %s   内存 %s\n  Docker %s   1Panel %s\n' \
+    "${PRETTY_NAME:-$OS_ID}" "$(uname -m)" "${free:-未知}" "${mem:-未知}" "$docker_status" "$panel_status"
+  if [[ ! -d /run/systemd/system || -e /.dockerenv || -e /run/.containerenv ]]; then
+    warn "实际安装需要使用 systemd 的 Linux 主机。这里可以预演"
+    return 0
+  fi
+  if (( EUID != 0 )); then info "实际安装需 sudo 或 root。普通用户检查可能不完整"; fi
+  if panel_present; then
+    if panel_services; then ok "1Panel 两项服务均在运行"; else warn "1Panel 服务不完整，请先检查现有安装"; fi
+    panel_recovery
+  elif panel_arch "$(uname -m)"; then
+    info "匹配的安装包  1Panel $PANEL_VERSION / $PANEL_ARCH"
+    if panel_choose_port && panel_free_port "$PANEL_PORT"; then
+      ok "可用面板端口 $PANEL_PORT（实际安装前会再次检查）"
+    else
+      warn "请在安装时重新选择面板端口"
+    fi
+  fi
+  if command -v docker >/dev/null; then
+    if systemctl is-active --quiet docker; then ok "Docker 服务运行中"; else warn "请检查本机 Docker 服务"; fi
+  fi
+  docker_preflight || warn "仍可选择只安装面板"
+  fw="$(panel_firewall || true)"
+  info "防火墙  ${fw:-未确认 UFW 或 firewalld 在运行}。请另行核对云安全组"
+}
+show_menu() {
+  printf '\n%sLinuxInit v%s   新装机助手%s\n' "$C_BOLD" "$SCRIPT_VERSION" "$C_OFF"
+  hr
+  printf '  回车  跟随向导选择用途（首次使用推荐）\n'
+  printf '    p   快速部署 1Panel 和 Docker\n'
+  printf '    c   检查这台机器能否安装      v   上次报告\n'
+  printf '    m   按模块自选                q   退出\n'
+  printf '  也可直接输入模块编号，如 2 3 8。高级全量模式用 a\n'
+  printf '  Enter = wizard | p = 1Panel | m = modules | q = quit\n'
+}
+show_modules() {
+  local id
+  hr
+  for id in "${MODULE_ORDER[@]}"; do
+    printf '  %2s  %s  ' "$id" "${MODULE_NAME[$id]}"
+    menu_status_line "$id"
+    printf '\n'
+  done
+  printf '  输入编号，用空格分开。13 报告始终最后执行。回车返回\n'
+}
+choose_profile() {
+  local choice
+  while true; do
+    hr
+    printf '  你想用这台机器做什么？\n\n'
+    printf '  1  用浏览器管理服务器、安装网站和应用（1Panel + Docker）\n'
+    printf '  2  只安装 1Panel，暂不安装 Docker，应用商店功能受限\n'
+    printf '  3  基础环境，校准时间并安装常用工具\n'
+    printf '  4  只准备 Docker 容器环境\n'
+    printf '  5  新建网站服务器，基础环境 + Docker + 1Panel\n'
+    printf '  这些方案都不会更改 SSH、网卡、系统账号或关闭防火墙。\n'
+    read -rp '  选 1–5 [默认 1]，b 返回，q 退出 > ' choice </dev/tty || exit 0
+    case "${choice,,}" in
+      1|"") PROFILE=panel ;;
+      2) PROFILE=panel-only ;;
+      3) PROFILE=core ;;
+      4) PROFILE=docker ;;
+      5) PROFILE=web ;;
+      b) return 1 ;;
+      q) exit 0 ;;
+      *) warn "请输入 1 到 5 的数字，或输入 b 返回"; continue ;;
+    esac
+    return 0
+  done
+}
+select_profile() {
+  WITH_DOCKER=0
+  case "$PROFILE" in
+    panel) RUN_MODULES=(10 14) ;;
+    panel-only) RUN_MODULES=(14) ;;
+    core) RUN_MODULES=(3 8) ;;
+    docker) RUN_MODULES=(10) ;;
+    web) RUN_MODULES=(3 8 10 14) ;;
+    *) die 13 "未知场景，请选择 panel / panel-only / core / docker / web" ;;
+  esac
+  if [[ "$PROFILE" == panel ]] && panel_present; then RUN_MODULES=(14); fi
+}
+docker_plan() {
+  if [[ ! -r /etc/os-release && "$DRY_RUN" == 1 ]]; then
+    printf '若已有 Docker 则检查并复用，否则安装 Docker CE 和 Compose'
+  elif command -v docker >/dev/null; then
+    printf '复用本机 Docker，检查服务和 Compose，保留现有配置'
+  else
+    printf '安装 Docker CE 和 Compose，镜像加速器 %s' "${ARG_DOCKER_REGISTRY:-docker.1ms.run}"
+  fi
+}
+panel_plan() {
+  if panel_present; then
+    printf '检测到安装痕迹，仅检查服务，不覆盖现有面板'
+  else
+    printf '安装 1Panel %s 到 /opt/1panel，TCP %s，账号 %s' "$PANEL_VERSION" "${PANEL_PORT:-自动从 10086 起选择}" "$PANEL_USER"
+    if [[ -n "$PANEL_ALLOW_IP" ]]; then printf '，追加放行 %s' "$PANEL_ALLOW_IP"; else printf '，保留防火墙规则'; fi
+  fi
+}
+edit_panel() {
+  local value
+  while true; do
+    read -rp "  面板端口 [回车保留 $PANEL_PORT] > " value </dev/tty || exit 0
+    [[ -n "$value" ]] || break
+    if panel_free_port "$value"; then PANEL_PORT="$value"; break; fi
+    warn "请输入 1024–65535 之间未占用且与 SSH 不同的端口"
+  done
+  while true; do
+    read -rp "  管理账号 [回车保留 $PANEL_USER] > " value </dev/tty || exit 0
+    [[ -n "$value" ]] || break
+    if panel_user_ok "$value"; then PANEL_USER="$value"; break; fi
+    warn "账号限 3–30 位英文字母、数字和下划线"
+  done
+  if panel_firewall >/dev/null; then
+    printf '  默认不开放端口。需要直连时可追加允许一台电脑，不会收紧已有规则。\n'
+    while true; do
+      read -rp "  允许的 IPv4 [回车保留 ${PANEL_ALLOW_IP:-不添加}，- 清除] > " value </dev/tty || exit 0
+      case "$value" in
+        "") break ;;
+        -) PANEL_ALLOW_IP=""; break ;;
+        *) if valid_ipv4 "$value"; then PANEL_ALLOW_IP="$value"; break; fi ;;
+      esac
+      warn "请填写单个 IPv4 地址"
+    done
+  fi
+}
+review_plan() {
+  local id choice can_edit=0 from_menu="$1"
+  if (( WITH_PANEL )) && ! panel_present; then
+    if ! panel_choose_port; then exit 13; fi
+    can_edit=1
+  fi
+  while true; do
+    hr
+    printf '  核对安装计划 · 输入 y 才会开始\n'
+    for id in "${RUN_MODULES[@]}"; do
+      [[ "$id" != 13 ]] || continue
+      if module_should_skip "$id"; then printf '  · 跳过 %s\n' "${MODULE_NAME[$id]}"; continue; fi
+      if already_done "$id"; then printf '  · 已完成，跳过 %s\n' "${MODULE_NAME[$id]}"; continue; fi
+      case "$id" in
+        3) printf '  · 时区 %s，启用网络校时\n' "${ARG_TIMEZONE:-Asia/Shanghai}" ;;
+        8) printf '  · 安装常用工具（%s）\n' "${ARG_TOOLS:-basic}" ;;
+        6) danger "将询问是否关闭防火墙和 SELinux，请核对云安全组" ;;
+        10) if [[ -n "$PROFILE" || "$WITH_PANEL" == 1 ]]; then printf '  · %s\n' "$(docker_plan)"
+            else printf '  · Docker 安装或更换镜像加速器\n'; fi ;;
+        11) danger "将询问是否更改 SSH 登录方式。务必保留当前连接" ;;
+        14) printf '  · %s\n' "$(panel_plan)" ;;
+        *) printf '  · %s\n' "${MODULE_NAME[$id]}" ;;
+      esac
+    done
+    if (( can_edit )); then
+      if [[ -z "${LINUX_INIT_PANEL_PASSWORD:-}" ]]; then
+        printf '  安装后屏幕会显示网址和随机密码，请立即保存。\n'
+      fi
+      danger "面板能管理整台服务器。请先用安全组限制 TCP $PANEL_PORT 的公网访问"
+      printf '  不清楚怎么放行时保留默认设置，安装后按提示用 SSH 隧道访问。\n'
+      printf '  e 修改端口、账号和访问选项\n'
+    fi
+    if [[ "$from_menu" == 1 ]]; then printf '  b 返回菜单\n'; fi
+    read -rp '  y 开始，回车或 q 取消 > ' choice </dev/tty || exit 0
+    case "${choice,,}" in
+      y|yes)
+        if (( can_edit )) && ! panel_free_port "$PANEL_PORT"; then
+          warn "端口 $PANEL_PORT 已被占用，请按 e 选择其他端口"; continue
+        fi
+        PANEL_CONFIRMED=1; return 0 ;;
+      e) if (( can_edit )); then edit_panel; else warn "当前计划没有可编辑的面板设置"; fi ;;
+      b) return 1 ;;
+      ""|q|n|no) info "已取消，未执行安装"; exit 0 ;;
+      *) warn "输入 y 开始，或按回车取消" ;;
+    esac
+  done
+}
+
+menu_loop() {
+  local inp token
+  local -a tokens
+  while true; do
+    show_menu
+    read -rp '  选择 [回车进入向导] > ' inp </dev/tty || die 13 "没有可用终端，请交互登录或显式指定参数"
+    case "${inp,,}" in
+      m)
+        show_modules
+        read -rp '  模块编号 > ' inp </dev/tty || exit 0
+        [[ -n "$inp" ]] || continue ;;
+    esac
+    case "${inp,,}" in
+      q|quit|exit) info "再见"; exit 0 ;;
+      b) continue ;;
+      v|view) if [[ -f "$REPORT_FILE" ]]; then cat "$REPORT_FILE"; else info "尚无历史报告"; fi; continue ;;
+      c) show_check; continue ;;
+      a|all)
+        danger "全量模式可能更换软件源、升级系统、调整网络、账号和 SSH。仅部署面板请选 p"
+        confirm "继续进入高级全量配置？" n || continue
+        ARG_ALL=1; return 0 ;;
+      p) PROFILE=panel; return 0 ;;
+      ""|w) choose_profile || continue; return 0 ;;
+      *)
+        read -ra tokens <<< "$inp"
+        for token in "${tokens[@]}"; do
+          if [[ ! "$token" =~ ^([1-9]|1[0-4])$ ]]; then
+            warn "无效编号 $token，未执行任何模块。请输入 1–14 或 m 查看列表"; continue 2
+          fi
+        done
+        RUN_MODULES=("${tokens[@]}")
+        return 0 ;;
+    esac
+  done
+}
+
+prepare_selection() {
+  local id selected
+  if [[ -n "$PROFILE" ]]; then
+    select_profile
+    ARG_TOOLS_SET=1
+  fi
+  if [[ -n "$FORCE_STEP" ]]; then RUN_MODULES+=("$FORCE_STEP"); fi
+  for id in ${RUN_MODULES[@]+"${RUN_MODULES[@]}"}; do
+    case "$id" in 10) WITH_DOCKER=1 ;; 12) WITH_NVIDIA=1 ;; 14) WITH_PANEL=1 ;; esac
+  done
+  if (( WITH_PANEL )); then
+    KEEP_FIREWALL=1
+    RUN_MODULES+=(14)
+    if (( WITH_DOCKER )); then RUN_MODULES+=(10); fi
+  fi
+  if (( ARG_ALL || ! ${#RUN_MODULES[@]} )); then
+    if (( ! ASSUME_YES )); then
+      if (( ! WITH_DOCKER )) && confirm "安装 Docker？" n; then WITH_DOCKER=1; fi
+      if (( ! WITH_NVIDIA )) && confirm "检测并安装 NVIDIA 驱动？" n; then WITH_NVIDIA=1; fi
+    fi
+    RUN_MODULES=("${MODULE_ORDER[@]}")
+  fi
+  selected=" ${RUN_MODULES[*]} 13 "
+  RUN_MODULES=()
+  for id in "${MODULE_ORDER[@]}"; do
+    if [[ "$id" == 14 && "$WITH_PANEL" == 0 ]]; then continue; fi
+    if [[ "$selected" == *" $id "* ]]; then RUN_MODULES+=("$id"); fi
+  done
+}
+
+plan_run() {
+  local from_menu=0
+  local original_firewall="$KEEP_FIREWALL" original_tools="$ARG_TOOLS_SET"
+  local original_docker="$WITH_DOCKER" original_nvidia="$WITH_NVIDIA"
+  while true; do
+    if (( ! ${#RUN_MODULES[@]} && ! ASSUME_YES && ! ARG_ALL && ! WITH_PANEL )) &&
+       [[ -z "$PROFILE$FORCE_STEP" ]]; then
+      if [[ "$(state_get STEP_12_STATUS)" == pending && "$(state_get NVIDIA_BOOT_ID)" != "$BOOT_ID" ]]; then
+        info "检测到待验证的 NVIDIA 驱动，继续模块 12"
+        RUN_MODULES=(12)
+      else
+        from_menu=1
+        menu_loop
+      fi
+    fi
+    prepare_selection
+    if (( ASSUME_YES )) || [[ -z "$PROFILE" && "$WITH_PANEL" == 0 && "$from_menu" == 0 ]]; then return 0; fi
+    if ! ( : </dev/tty ) 2>/dev/null; then die 13 "当前没有交互终端。请先预演，自动部署时加 --yes 并按需提供面板密码"; fi
+    if review_plan "$from_menu"; then return 0; fi
+    if (( ! from_menu )); then info "已取消，未执行安装"; exit 0; fi
+    RUN_MODULES=() PROFILE="" ARG_ALL=0 WITH_PANEL=0 WITH_DOCKER="$original_docker" WITH_NVIDIA="$original_nvidia"
+    KEEP_FIREWALL="$original_firewall" ARG_TOOLS_SET="$original_tools"
+    PANEL_PORT="" PANEL_USER=paneladmin PANEL_ALLOW_IP=""
+  done
+}
 
 # 为第三方脚本使用私有工作目录，避免在调用者的目录中处理固定名称的临时文件。
 run_vendor() (
@@ -1100,9 +1664,60 @@ step_9() {
 }
 
 # ================================================================ 模块 10: Docker
+docker_preflight() {
+  local tool
+  command -v docker >/dev/null && return 0
+  for tool in podman containerd runc dockerd kubelet; do
+    if command -v "$tool" >/dev/null; then
+      err "检测到 $tool，自动安装 Docker 可能影响现有容器。请先处理冲突或选择仅安装 1Panel"
+      return 1
+    fi
+  done
+  if [[ -e /etc/docker/daemon.json || -e /var/lib/docker || -S /var/run/docker.sock ]]; then
+    err "有 Docker 配置或数据但缺少客户端。请先恢复原安装，或选择仅安装 1Panel"
+    return 1
+  fi
+}
+docker_fresh_installer() {
+  # 上游安装器在新装路径中也会尝试 remove / autoremove。仅使用禁用清理的临时副本。
+  awk '
+    /^[[:space:]]+uninstall_original_version$/ { print "        :"; skipped++; next }
+    { print }
+    END { if (skipped!=2) exit 1 }
+  ' "$1" > "$2" && bash -n "$2"
+}
 step_10() {
+  if [[ -z "$PROFILE" && "$WITH_PANEL" == 0 ]]; then
+    configure_docker
+    return $?
+  fi
+  # 场景安装不改用户组，也不重配已有 Docker。始终检查本机服务。
+  local ASSUME_YES=1 TARGET_USER="" DOCKER_HOST=unix:///var/run/docker.sock DOCKER_CONTEXT="" version
+  export DOCKER_HOST DOCKER_CONTEXT
+  if ! command -v docker >/dev/null 2>&1; then
+    configure_docker || return 1
+  else
+    info "已找到 Docker，保留已有镜像源、容器和配置"
+  fi
+  if ! version="$(timeout 20 docker version --format '{{.Server.Version}}' 2>/dev/null)" || [[ -z "$version" ]]; then
+    err "本机 Docker 服务不可用。请检查 sudo systemctl status docker，恢复后重试"
+    return 1
+  fi
+  if ! timeout 20 docker compose version >/dev/null 2>&1; then
+    err "缺少 Docker Compose 插件。请安装 docker-compose-plugin 后重试，或选择只安装面板"
+    return 1
+  fi
+  state_set INFO_DOCKER "$version"
+  ok "Docker $version 和 Compose 可用"
+}
+configure_docker() {
   local vendor rc=0
   vendor="$(resolve_vendor DockerInstallation.sh)" || { err "未找到 vendor/DockerInstallation.sh"; return 1; }
+  if ! command -v docker >/dev/null; then
+    docker_preflight || return 1
+    docker_fresh_installer "$vendor" "$VENDOR_TMP/docker-fresh.sh" || { err "无法确认 Docker 安装脚本的安全安装路径"; return 1; }
+    vendor="$VENDOR_TMP/docker-fresh.sh"
+  fi
   backup_repos && backup_file /etc/docker/daemon.json || return 1
   command -v jq >/dev/null 2>&1 || run_cmd "$PKG" install -y jq || return 1
   if command -v docker >/dev/null 2>&1; then
@@ -1137,6 +1752,7 @@ step_10() {
     state_set INFO_DOCKER "$dver"
     ok "Docker 版本: $dver"
     if docker compose version >/dev/null 2>&1; then ok "Docker Compose 插件可用"; else warn "Docker Compose 插件不可用"; fi
+    if [[ -n "$PROFILE" || "$WITH_PANEL" == 1 ]]; then return 0; fi
     if timeout 90 docker run --rm hello-world >/dev/null 2>&1; then
       ok "hello-world 冒烟测试通过"
     else
@@ -1540,6 +2156,7 @@ gen_report() {
   printf '\n  %-4s %-28s %s\n' "ID" "模块" "状态/耗时"
   printf '  %s\n' "──  ──────────────────────────  ─────────────"
   for id in "${MODULE_ORDER[@]}"; do
+    if [[ -n "$PROFILE" && " ${RUN_MODULES[*]} " != *" $id "* ]]; then continue; fi
     dur="$(state_get "STEP_${id}_DUR")"
     st="$(module_status_char "$id")"
     local durs=""
@@ -1551,21 +2168,34 @@ gen_report() {
   h="$(state_get INFO_HOSTNAME)"; u="$(state_get INFO_USER)"; p="$(state_get INFO_SSH_PORT)"
   tz="$(state_get INFO_TZ)"; tn="$(state_get INFO_TUNE)"; dk="$(state_get INFO_DOCKER)"
   nv="$(state_get INFO_NVIDIA)"; sel="$(state_get SELINUX_MODE)"; fw="$(state_get FIREWALL_KEPT)"
+  if [[ -n "$PROFILE" ]]; then
+    h="" u="" p="" tn="" nv="" sel=""
+    if [[ " ${RUN_MODULES[*]} " != *" 3 "* ]]; then tz=""; fi
+    if [[ " ${RUN_MODULES[*]} " != *" 10 "* ]]; then dk=""; fi
+  fi
   [[ -n "$h" ]]  && printf '  主机名: %s\n' "$h"
   [[ -n "$tz" ]] && printf '  时区: %s\n' "$tz"
   [[ -n "$tn" ]] && printf '  内核调优: %s 档\n' "$tn"
   ssh_user="$(state_get INFO_SSH_USER)"
   [[ -n "$u" ]] && printf '  用户: %s（sudo 规则 %s）\n' "$u" "$(state_get INFO_SUDO)"
   [[ -n "$p" ]] && printf '  上次 SSH 配置: 端口 %s / 禁 root / 仅密钥登录\n' "$p"
-  case "$fw" in
-    1) printf '  防火墙: 保留原配置\n' ;;
-    0) printf '  防火墙: 已执行关闭操作，请核查云安全组\n' ;;
-    *) printf '  防火墙: 此前没有操作记录\n' ;;
-  esac
+  if [[ -n "$PROFILE" ]]; then
+    printf '  本次没有关闭防火墙或修改 SSH。云安全组请在服务商控制台核对。\n'
+  else
+    case "$fw" in
+      1) printf '  防火墙: 保留原配置\n' ;;
+      0) printf '  防火墙: 已执行关闭操作，请核查云安全组\n' ;;
+      *) printf '  防火墙: 此前没有操作记录\n' ;;
+    esac
+  fi
   [[ -n "$sel" ]] && printf '  SELinux: %s\n' "$(getenforce 2>/dev/null || echo "$sel")"
   [[ -n "$dk" ]] && printf '  Docker: %s\n' "$dk"
-  if [[ -n "$(state_get INFO_CUDA)" ]]; then printf '  CUDA Toolkit: %s\n' "$(state_get INFO_CUDA)"; fi
+  if [[ -z "$PROFILE" && -n "$(state_get INFO_CUDA)" ]]; then printf '  CUDA Toolkit: %s\n' "$(state_get INFO_CUDA)"; fi
   [[ -n "$nv" ]] && printf '  NVIDIA: %s\n' "$nv"
+  if [[ -n "${RUN_STATUS[14]:-}" || ( -z "$PROFILE" && -n "$(state_get INFO_PANEL_VERSION)" ) ]]; then
+    if (( PANEL_FRESH )); then printf '  本次安装 1Panel %s · TCP %s\n' "$PANEL_VERSION" "$PANEL_PORT"; fi
+    printf '  1Panel 查看入口  sudo 1pctl user-info    重置密码  sudo 1pctl update password\n'
+  fi
   # 重启提醒
   local hn hn_v
   hn="$(state_get REBOOT_HINT_N 2>/dev/null || echo 0)"
@@ -1590,6 +2220,10 @@ step_13() {
   local report
   report="$(gen_report)" || return 1
   printf '%s\n' "$report"
+  if (( PANEL_FRESH )); then
+    panel_display "$PANEL_LOGIN_ENTRY" "$PANEL_LOGIN_PASSWORD"
+    PANEL_LOGIN_ENTRY="" PANEL_LOGIN_PASSWORD=""
+  fi
   write_file "$REPORT_FILE" 600 <<< "$report" || return 1
   ok "报告已存档: $REPORT_FILE"
   [[ $DRY_RUN -eq 1 ]] && return 0
@@ -1667,56 +2301,6 @@ menu_status_line() {
   fi
   module_status_char "$id"
 }
-show_menu() {
-  printf '\n%s╭──────────────────────────────────────────────────────────╮%s\n' "$C_CYAN$C_BOLD" "$C_OFF"
-  printf '%s│          LinuxInit · Linux 新装系统初始化 v%-12s│%s\n' "$C_CYAN$C_BOLD" "$SCRIPT_VERSION" "$C_OFF"
-  printf '%s│    主机: %-14s 系统: %-24s│%s\n' "$C_CYAN" "$(hostname 2>/dev/null || echo -)" "${PRETTY_NAME:--}" "$C_OFF"
-  printf '%s╰──────────────────────────────────────────────────────────╯%s\n' "$C_CYAN" "$C_OFF"
-  printf '\n   %-3s %-30s %s\n' "ID" "模块" "状态"
-  printf '   %s\n' "──  ──────────────────────────  ──────────"
-  local id
-  for id in "${MODULE_ORDER[@]}"; do
-    printf '   %-3s %-30s ' "$id" "${MODULE_NAME[$id]}"
-    menu_status_line "$id"
-    printf '\n'
-  done
-  printf '   %s\n' "──  ──────────────────────────  ──────────"
-   printf '   %sa%s   全部执行（按推荐顺序 1→13）\n' "$C_BOLD" "$C_OFF"
-   printf '   %sv%s   查看上次运行报告\n' "$C_BOLD" "$C_OFF"
-   printf '   %sq%s   退出\n' "$C_BOLD" "$C_OFF"
-   printf '\n   选择: 输入编号运行模块，可多选（如 2 3 7），将按推荐顺序执行\n'
-   printf '   %sInput: module IDs (e.g. 2 3 7) | a = run all | v = last report | q = quit%s\n' "$C_GRAY" "$C_OFF"
-}
-menu_loop() {
-  local inp token found
-  while true; do
-    show_menu
-    read -r -p "$(printf '%s   选择: %s' "$C_BOLD" "$C_OFF")" inp </dev/tty || { warn "无交互终端，退出"; exit 0; }
-    case "${inp,,}" in
-      q|quit|exit) info "再见"; exit 0 ;;
-      v|view) if [[ -f "$REPORT_FILE" ]]; then cat "$REPORT_FILE"; else info "尚无历史报告"; fi; continue ;;
-      a|all) ARG_ALL=1; RUN_MODULES=("${MODULE_ORDER[@]}"); break ;;
-      "") continue ;;
-      *)
-        local -a picked=()
-        found=0
-        local -a tokens
-        read -ra tokens <<< "$inp"
-        for token in "${tokens[@]}"; do
-          if [[ "$token" =~ ^([1-9]|1[0-3])$ ]]; then
-            picked+=("$token"); found=1
-          else
-            warn "无效编号: $token（1-13）"
-          fi
-        done
-        if [[ $found -eq 1 ]]; then
-          mapfile -t RUN_MODULES < <(printf '%s\n' ${picked[@]+"${picked[@]}"} | sort -nu)
-          break
-        fi
-        ;;
-    esac
-  done
-}
 
 # ================================================================ 模块调度
 declare -A RUN_STATUS=()
@@ -1751,6 +2335,8 @@ print_module_head() {
   hr
 }
 already_done() {
+  [[ "$1" != 14 ]] || return 1
+  if [[ "$1" == 10 && ( -n "$PROFILE" || "$WITH_PANEL" == 1 ) ]]; then return 1; fi
   [[ "$1" != 13 && "$FORCE_STEP" != "$1" && "$(state_get "STEP_$1_STATUS")" == "done" ]] || return 1
   if [[ "$1" == 12 && "$WITH_CUDA" == 1 && -z "$(state_get INFO_CUDA)" ]]; then return 1; fi
   return 0
@@ -1802,7 +2388,9 @@ preview_module() {
     8) action="${ARG_TOOLS:-basic} 组" ;;
     9) action="${TARGET_USER:-需指定用户}，合并公钥，sudo "
        if (( SUDO_REQUIRE_PASSWORD )); then action+="需要密码"; else action+="NOPASSWD 免密"; fi ;;
-    10) action="安装或配置 Docker，镜像加速器 ${ARG_DOCKER_REGISTRY:-docker.1ms.run}" ;;
+    10) if [[ -n "$PROFILE" || "$WITH_PANEL" == 1 ]]; then action="$(docker_plan)"
+        else action="安装或配置 Docker，镜像加速器 ${ARG_DOCKER_REGISTRY:-docker.1ms.run}"; fi ;;
+    14) action="$(panel_plan)" ;;
     11) action="验证账户及公钥、放行 TCP ${ARG_SSH_PORT:-22222}、禁 root、仅密钥，校验并应用" ;;
     12) if [[ -n "$OS_ID" && "$OS_ID" != ubuntu ]]; then action="仅 Ubuntu 支持，跳过"
         else
@@ -1821,12 +2409,24 @@ LinuxInit —— Linux 新装系统通用初始化脚本 v$SCRIPT_VERSION（需�
 
 用法: bash linux-init.sh [模块ID...] [选项]    （无参数 = 交互主菜单）
 
-模块ID: 1=换源 2=更新 3=时区 4=主机名 5=网络 6=防火墙 7=调优 8=软件 9=用户 10=Docker 11=SSH 12=NVIDIA 13=报告
+模块ID: 1=换源 2=更新 3=时区 4=主机名 5=网络 6=防火墙 7=调优 8=软件 9=用户 10=Docker 11=SSH 12=NVIDIA 13=报告 14=1Panel
         单独执行: linux-init.sh 11      多选: linux-init.sh 1 2 3      全部: --all
 
+新手部署
+      --check               只读检查系统、容量与服务，不安装
+      --profile <场景>      panel 面板和 Docker，panel-only 只装面板，docker 只装 Docker
+                            core 时区与工具，web 基础环境 + Docker + 1Panel
+      --with-1panel         追加模块 14，单独使用只装面板，搭配 --with-docker 可加 Docker
+      --panel-port <端口>   默认从 10086 起找空闲端口，允许 1024–65535
+      --panel-user <账号>   默认 paneladmin，3–30 位字母、数字和下划线
+      --panel-allow-ip <IP> 在已启用的 UFW 或 firewalld 中追加允许一个 IPv4
+      --panel-package <包>  本地 1Panel $PANEL_VERSION 官方 tar.gz，校验 SHA256
+      无终端安装请设置 LINUX_INIT_PANEL_PASSWORD，勿通过参数传入密码。
+      指定面板参数会选择 14。含面板时保留防火墙和 SELinux，已有面板不覆盖。
+
 运行控制
-  -y, --yes                 无人值守（无模块 ID 时等价 --all）
-      --all                 按推荐顺序执行全部模块（可配合 --skip-* 剔除）
+  -y, --yes                 无人值守（无模块、场景或面板参数时等价 --all）
+      --all                 全量初始化（1Panel 仍需明确选择）
       --dry-run             只读预演，不提权、不联网、不落盘（按无人值守默认值）
       --force-step <ID>     强制重跑指定模块（配合断点续跑）
       --force               未识别的 Linux 发行版按 Debian 系尝试
@@ -1866,8 +2466,10 @@ LinuxInit —— Linux 新装系统通用初始化脚本 v$SCRIPT_VERSION（需�
       --nvidia-driver <分支>    手动指定驱动分支（如 580-open；缺省自动选型）
       --strict-mirror       换源失败即终止（默认仅警告）
 
-凭据传入（唯一安全通道，不提供命令行密码参数）
-  LINUX_INIT_USER_PASSWORD  环境变量，新用户密码；缺省则交互式输入
+凭据传入（不提供命令行密码参数）
+  LINUX_INIT_USER_PASSWORD   系统账户密码
+  LINUX_INIT_PANEL_PASSWORD  独立面板密码，12–30 位，含大小写字母及数字，可用符号 _!@%,.
+                             有终端时留空将生成随机密码并直接在终端显示
 
 更多文档: 需求文档.md / README.md
 EOF
@@ -1878,7 +2480,7 @@ parse_args() {
   local value
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --force-step|--lang|--tune|--tools|--hostname|--nic|--hosts-entry|--dns|--timezone|--user|--pubkey|--pubkey-file|--pubkey-url|--ssh-port|--mirror|--docker-registry|--nvidia-driver)
+      --profile|--panel-port|--panel-user|--panel-allow-ip|--panel-package|--force-step|--lang|--tune|--tools|--hostname|--nic|--hosts-entry|--dns|--timezone|--user|--pubkey|--pubkey-file|--pubkey-url|--ssh-port|--mirror|--docker-registry|--nvidia-driver)
         value="${2:-}"
         [[ -n "$value" && "$value" != -* && "$value" != *$'\n'* && "$value" != *$'\r'* ]] ||
           die 13 "$1 缺少有效参数（--help 查看用法）" ;;
@@ -1886,6 +2488,14 @@ parse_args() {
     case "$1" in
       -y|--yes) ASSUME_YES=1 ;;
       --all) ARG_ALL=1 ;;
+      --check) CHECK_ONLY=1 ;;
+      --profile) [[ -z "$PROFILE" ]] || die 13 "只能选择一个场景"; PROFILE="$2"; shift ;;
+      --with-1panel) WITH_PANEL=1 ;;
+      --panel-password|--panel-password=*) die 13 "请使用 LINUX_INIT_PANEL_PASSWORD，不要通过命令行传入密码" ;;
+      --panel-port) WITH_PANEL=1; PANEL_PORT="$2"; shift ;;
+      --panel-user) WITH_PANEL=1; PANEL_USER="$2"; shift ;;
+      --panel-allow-ip) WITH_PANEL=1; PANEL_ALLOW_IP="$2"; shift ;;
+      --panel-package) WITH_PANEL=1; PANEL_PACKAGE="$2"; shift ;;
       --dry-run) DRY_RUN=1 ;;
       --force) FORCE=1 ;;
       --reboot) REBOOT_AUTO=1 ;;
@@ -1932,7 +2542,7 @@ parse_args() {
   [[ -z "$TARGET_USER" ]] || valid_username "$TARGET_USER" || die 13 "非法或保留用户名"
   [[ -z "$ARG_SSH_PORT" ]] || valid_port "$ARG_SSH_PORT" || die 13 "--ssh-port 必须在 1024 到 65535 之间"
   [[ -z "$ARG_HOSTNAME" ]] || { valid_hostname "$ARG_HOSTNAME" && (( ${#ARG_HOSTNAME} <= 64 )); } || die 13 "非法主机名（最长 64 字节）"
-  [[ -z "$FORCE_STEP" || "$FORCE_STEP" =~ ^([1-9]|1[0-3])$ ]] || die 13 "无效 --force-step"
+  [[ -z "$FORCE_STEP" || "$FORCE_STEP" =~ ^([1-9]|1[0-4])$ ]] || die 13 "无效 --force-step"
   [[ -z "$ARG_DNS" ]] || valid_dns "$ARG_DNS" || die 13 "无效 --dns"
   [[ -z "$ARG_TIMEZONE" || ( "$ARG_TIMEZONE" =~ ^[[:alnum:]_+-]+(/[[:alnum:]_+-]+)*$ && -f "/usr/share/zoneinfo/$ARG_TIMEZONE" ) ]] || die 13 "无效 --timezone"
   [[ -z "$ARG_PUBKEY_URL" ]] || url_is_safe "$ARG_PUBKEY_URL" || die 13 "--pubkey-url 需使用公网 HTTPS 域名"
@@ -1947,6 +2557,28 @@ parse_args() {
   [[ -z "$ARG_CUDA_VER" || "$ARG_CUDA_VER" =~ ^(11|12|13)[.-][0-9]+$ ]] || die 13 "无效 CUDA 版本"
   [[ "${LINUX_INIT_USER_PASSWORD:-}" != *$'\n'* && "${LINUX_INIT_USER_PASSWORD:-}" != *$'\r'* ]] || die 13 "密码不得包含换行"
   if (( WITH_CUDA )) || [[ -n "$ARG_NVIDIA_DRIVER" ]]; then WITH_NVIDIA=1; fi
+  if [[ -n "$PROFILE" ]]; then
+    if [[ -n "$FORCE_STEP" ]] || (( ARG_ALL || ${#RUN_MODULES[@]} || WITH_NVIDIA )); then
+      die 13 "场景不能与模块编号、--all、--force-step 或 GPU 安装混用"
+    fi
+    case "$PROFILE" in
+      panel|web) ;;
+      panel-only) (( ! WITH_DOCKER )) || die 13 "需要 Docker 请使用 --profile panel" ;;
+      core) (( ! WITH_DOCKER && ! WITH_PANEL )) || die 13 "需要 Docker 或面板请选择对应场景" ;;
+      docker) (( ! WITH_PANEL )) || die 13 "请选择含 1Panel 的场景" ;;
+      *) die 13 "未知场景，请选择 panel / panel-only / core / docker / web" ;;
+    esac
+  fi
+  if [[ -n "$PANEL_PORT" ]]; then
+    if ! valid_port "$PANEL_PORT" || [[ "$PANEL_PORT" == "${ARG_SSH_PORT:-22222}" ]]; then
+      die 13 "面板端口须在 1024–65535 之间，并与 SSH 不同"
+    fi
+  fi
+  panel_user_ok "$PANEL_USER" || die 13 "面板账号限 3–30 位英文字母、数字和下划线"
+  [[ -z "$PANEL_ALLOW_IP" ]] || valid_ipv4 "$PANEL_ALLOW_IP" || die 13 "请指定单个 IPv4 地址"
+  [[ -z "$PANEL_PACKAGE" || ( -f "$PANEL_PACKAGE" && -r "$PANEL_PACKAGE" ) ]] || die 13 "面板安装包不可读"
+  [[ -z "${LINUX_INIT_PANEL_PASSWORD:-}" ]] || panel_password_ok "$LINUX_INIT_PANEL_PASSWORD" ||
+    die 13 "面板密码须为 12–30 位，含大小写字母和数字，可用符号 _!@%,."
   # 值校验
   case "$ARG_TUNE" in mild|aggressive|off) ;; *) die 13 "--tune 仅支持 mild|aggressive|off" ;; esac
   if [[ -n "$ARG_TOOLS" ]]; then case "$ARG_TOOLS" in basic|dev|none) ;; *) die 13 "--tools 仅支持 basic|dev|none" ;; esac; fi
@@ -1956,7 +2588,7 @@ parse_args() {
   fi
 }
 parse_positional() {
-  [[ "$1" =~ ^([1-9]|1[0-3])$ ]] || die 13 "无效模块 ID: $1（1-13，--help 查看用法）"
+  [[ "$1" =~ ^([1-9]|1[0-4])$ ]] || die 13 "无效模块 ID: $1（1-14，--help 查看用法）"
   RUN_MODULES+=("$1")
 }
 
@@ -1970,8 +2602,10 @@ will_run() {
 }
 validate_plan() {
   local id
+  if will_run 10; then docker_preflight || die 13 "Docker 预检未通过，尚未执行任何模块"; fi
+  if will_run 14; then panel_preflight || die 13 "1Panel 预检未通过，尚未执行任何模块"; fi
   if [[ -z "$TARGET_USER" ]] && already_done 9; then TARGET_USER="$(state_get INFO_USER)"; fi
-  if { will_run 9 || will_run 10 || will_run 11; } && [[ -n "$TARGET_USER" ]] && id -u "$TARGET_USER" >/dev/null 2>&1 && ! normal_account "$TARGET_USER"; then
+  if { will_run 9 || { will_run 10 && [[ -z "$PROFILE" && "$WITH_PANEL" == 0 ]]; } || will_run 11; } && [[ -n "$TARGET_USER" ]] && id -u "$TARGET_USER" >/dev/null 2>&1 && ! normal_account "$TARGET_USER"; then
     die 13 "拒绝修改系统账户或不可登录账户"
   fi
   if will_run 5; then
@@ -2012,6 +2646,7 @@ main() {
   [[ $SHOW_HELP -eq 1 ]] && { usage; exit 0; }
 
   local id
+  if (( CHECK_ONLY )); then DRY_RUN=1; detect_os; show_check; return 0; fi
   detect_os
   if (( DRY_RUN )); then
     info "只读预演，按无人值守默认选项展示。不会验证网络、软件仓库或远程登录"
@@ -2024,34 +2659,7 @@ main() {
   fi
   info "系统: ${PRETTY_NAME:-$OS_ID}  LinuxInit v$SCRIPT_VERSION"
 
-  if [[ -n "$FORCE_STEP" && "$ARG_ALL" == 0 && ${#RUN_MODULES[@]} == 0 ]]; then
-    RUN_MODULES=("$FORCE_STEP")
-  fi
-  if (( ! ${#RUN_MODULES[@]} && ! ASSUME_YES && ! ARG_ALL )); then
-    if [[ "$(state_get STEP_12_STATUS)" == pending && "$(state_get NVIDIA_BOOT_ID)" != "$BOOT_ID" ]]; then
-      info "检测到待验证的 NVIDIA 驱动，继续模块 12"
-      RUN_MODULES=(12)
-    else
-      menu_loop
-    fi
-  fi
-  if (( ARG_ALL || ! ${#RUN_MODULES[@]} )); then
-    RUN_MODULES=("${MODULE_ORDER[@]}")
-    if (( ! ASSUME_YES )); then
-      if (( ! WITH_DOCKER )) && confirm "安装 Docker？" n; then WITH_DOCKER=1; fi
-      if (( ! WITH_NVIDIA )) && confirm "检测并安装 NVIDIA 驱动？" n; then WITH_NVIDIA=1; fi
-    fi
-  else
-    for id in "${RUN_MODULES[@]}"; do
-      [[ "$id" == 10 ]] && WITH_DOCKER=1
-      [[ "$id" == 12 ]] && WITH_NVIDIA=1
-    done
-  fi
-  if [[ -n "$FORCE_STEP" ]]; then
-    RUN_MODULES+=("$FORCE_STEP")
-    case "$FORCE_STEP" in 10) WITH_DOCKER=1 ;; 12) WITH_NVIDIA=1 ;; esac
-  fi
-  mapfile -t RUN_MODULES < <(printf '%s\n' "${RUN_MODULES[@]}" 13 | sort -nu)
+  plan_run
   if (( DRY_RUN )); then
     if command -v ssh-keygen >/dev/null; then
       for id in ${ARG_PUBKEYS[@]+"${ARG_PUBKEYS[@]}"}; do valid_pubkey "$id" || die 13 "公钥格式无效"; done
@@ -2061,8 +2669,11 @@ main() {
     return 0
   fi
   validate_plan
+  local current=0
   for id in "${RUN_MODULES[@]}"; do
     [[ "$id" == 13 ]] && continue
+    current=$((current+1))
+    printf '\n%s[%s/%s]%s %s\n' "$C_BOLD" "$current" "$((${#RUN_MODULES[@]}-1))" "$C_OFF" "${MODULE_NAME[$id]}"
     if ! run_module "$id" && [[ "$id" == 1 && "$STRICT_MIRROR" == 1 ]]; then
       err "严格换源失败，停止后续操作"; break
     fi
